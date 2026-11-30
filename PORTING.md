@@ -121,8 +121,13 @@ the gateway's chokepoint scrubs for every sandboxed child, which drops
 variable, but one it runs unconfined (Windows, or an operator who opted into an
 unconfined run) did, so an `ssh://` vault that authenticates only through an
 ssh-agent socket no longer syncs there; a key file still works. An
-`MD_NOTEBOOK_GIT_BIN` override must name a file called `git` (`git.exe`), because
-the hook check runs git by name from that folder.
+`MD_NOTEBOOK_GIT_BIN` override must be an absolute path to a file called `git`
+(`git.exe`), because the hook check runs git by name from that folder. On Windows
+the trusted git's folder is put at the front of the backend's own PATH, since
+Windows looks a child up on the parent's PATH, and git no longer gets a console
+process group of its own (`CREATE_NEW_PROCESS_GROUP`), which the backend SDK's
+spawn does not set; the backend runs without a console, so no console signal
+reaches either.
 
 ## Page: dashboard modules the bundle cannot import
 
@@ -203,7 +208,8 @@ is pinned by `tests/test_manifest_contract.py`.
   `test/test_server_md_notebook_facade.py`, which holds the facade to Kiro
   Crew's repository-wide facade-mirror scan; `test_md_notebook_state.py`,
   `test_md_notebook_real_sandbox.py` and `test_sandbox_md_notebook_carveout.py`,
-  which test core's state moves and sandbox.
+  which test core's state moves and sandbox (their few backend-side cases moved
+  here with the built-in copy's deletion, below).
 - `ui/tests/`: the sixteen frontend suites, with imports pointed at `ui/src/`.
   Four changed: the Mermaid suite stubs `host/mermaidRuntime` instead of the
   `mermaid` package (and its fragment reference rides on an `<a>`, because

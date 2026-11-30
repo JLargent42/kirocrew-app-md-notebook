@@ -7,8 +7,9 @@ ported from Kiro Crew's ``test/test_git_config_hooks.py`` with the built-in copy
 
 * argv tests run on any git: ``git config`` lists a ``hook.*`` key whatever the version,
   so the disable flag either reaches the spawned argv or it does not.
-* the firing test needs git 2.54+, the first version that runs config hooks, and skips
-  below it. It proves the flag actually stops the hook.
+* the firing tests need git 2.54+, the first version that runs config hooks, and skip
+  below it: one shows the planted hook fires without the overrides, the other that the
+  overrides stop it.
 """
 
 from __future__ import annotations
@@ -110,8 +111,32 @@ async def test_a_hook_listing_failure_is_a_git_error(repo: Path, monkeypatch) ->
     _use_path_git(monkeypatch)
     with (repo / ".git" / "config").open("a") as fh:
         fh.write('[hook "a=b"]\n\tcommand = true\n')
-    with pytest.raises(git_ops.GitError):
+    with pytest.raises(git_ops.GitError, match="cannot be disabled"):
         await git_ops.run_git(["status"], str(repo))
+
+
+@needs_config_hooks
+@pytest.mark.asyncio
+async def test_without_the_overrides_the_planted_hook_fires(
+    repo: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """The positive control: the planted hook does run under ``run_git``'s own environment.
+
+    Only the hook overrides are taken away (the listing answers the recursion pins alone),
+    so the test below proves that the overrides, and nothing else, stop the hook.
+    """
+    _use_path_git(monkeypatch)
+    marker = tmp_path / "marker"
+    _plant(repo, marker)
+
+    async def recursion_pins_only(cwd, **kwargs):
+        return ["-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false"]
+
+    monkeypatch.setattr(git_ops, "git_hook_disable_args_async", recursion_pins_only)
+    (repo / "a.txt").write_text("b\n")
+    await git_ops.run_git(["add", "-A"], str(repo))
+    await git_ops.run_git(["commit", "-qm", "x"], str(repo))
+    assert marker.exists(), "the planted hook never fires, so the test below proves nothing"
 
 
 @needs_config_hooks

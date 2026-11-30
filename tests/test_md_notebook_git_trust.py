@@ -860,8 +860,8 @@ def test_git_bin_resolves_and_fails_closed(fixtures, monkeypatch, tmp_path: Path
     # A non-executable override is refused rather than silently falling back to
     # a PATH lookup (the hijack vector).
     monkeypatch.setattr(git_ops, "_git_bin_memo", None)
-    monkeypatch.setenv("MD_NOTEBOOK_GIT_BIN", str(tmp_path / "not-git"))
-    with pytest.raises(git_ops.GitError):
+    monkeypatch.setenv("MD_NOTEBOOK_GIT_BIN", str(tmp_path / ("git.exe" if os.name == "nt" else "git")))
+    with pytest.raises(git_ops.GitError, match="not an executable file"):
         git_ops._git_bin()
     # A real system git resolves to an absolute path.
     monkeypatch.setattr(git_ops, "_git_bin_memo", None)

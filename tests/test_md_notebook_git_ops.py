@@ -114,7 +114,15 @@ def test_a_git_override_not_named_git_is_refused(monkeypatch, tmp_path) -> None:
     other.chmod(0o755)
     monkeypatch.setattr(git_ops, "_git_bin_memo", None)
     monkeypatch.setenv("MD_NOTEBOOK_GIT_BIN", str(other))
-    with pytest.raises(git_ops.GitError, match="must name a file called git"):
+    with pytest.raises(git_ops.GitError, match="absolute path to a file called git"):
+        git_ops._git_bin()
+
+
+def test_a_relative_git_override_is_refused(monkeypatch) -> None:
+    """A relative override would resolve against the vault in the child, not here."""
+    monkeypatch.setattr(git_ops, "_git_bin_memo", None)
+    monkeypatch.setenv("MD_NOTEBOOK_GIT_BIN", "git")
+    with pytest.raises(git_ops.GitError, match="absolute path to a file called git"):
         git_ops._git_bin()
 
 

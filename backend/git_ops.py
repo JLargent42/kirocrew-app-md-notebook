@@ -27,7 +27,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -473,10 +472,16 @@ def _git_bin() -> str:
         return _git_bin_memo
     override = os.environ.get("MD_NOTEBOOK_GIT_BIN")
     if override:
-        if os.path.basename(override).lower() not in ("git", "git.exe"):
+        if not os.path.isabs(override) or os.path.basename(override).lower() not in (
+            "git",
+            "git.exe",
+        ):
             # The hook check runs ``git`` by name from the override's folder, so a file
-            # named otherwise would leave it listing hooks with some other git, or none.
-            raise GitError(f"MD_NOTEBOOK_GIT_BIN must name a file called git: {override}")
+            # named otherwise would leave it listing hooks with some other git, or none;
+            # and a relative path would resolve against the vault in the child.
+            raise GitError(
+                f"MD_NOTEBOOK_GIT_BIN must be an absolute path to a file called git: {override}"
+            )
         if os.path.isfile(override) and os.access(override, os.X_OK):
             _git_bin_memo = override
             return override
@@ -645,22 +650,56 @@ def _hook_scan_env(env: dict[str, str], git: str) -> dict[str, str]:
     return scan_env
 
 
+def _windows_folders(names: tuple[str, ...]) -> list[str]:
+    """The folders the Win32 calls *names* answer, each one that answered.
+
+    ``GetModuleFileNameW`` names this process's own program file, which under a venv
+    is the base interpreter its ``python.exe`` redirector started, not
+    ``sys.executable``; ``GetSystemDirectoryW`` and ``GetWindowsDirectoryW`` name the
+    system folders without trusting ``%SystemRoot%``, which a user's environment can
+    set.
+    """
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    out: list[str] = []
+    for name in names:
+        buf = ctypes.create_unicode_buffer(32768)
+        if name == "GetModuleFileNameW":
+            size = kernel32.GetModuleFileNameW(None, buf, len(buf))
+            value = os.path.dirname(buf.value) if size else ""
+        else:
+            size = getattr(kernel32, name)(buf, len(buf))
+            value = buf.value if size else ""
+        if value:
+            out.append(value)
+    return out
+
+
 def _windows_child_git() -> Optional[str]:
     """The ``git.exe`` Windows would start for a bare ``git``, in ``CreateProcess`` order.
 
-    A name with no folder is looked up in this interpreter's own folder, then this
-    process's working directory, then the system folders, and only then on this
-    process's PATH, whatever environment the child is given. ``shutil.which`` looks at
-    the working directory and PATH alone, so it could pass a check that the real lookup
-    would not.
+    A name with no folder is looked up in the folder of the program this process runs,
+    then this process's working directory, then the system folders, and only then on
+    this process's PATH, whatever environment the child is given. ``shutil.which``
+    looks at the working directory and PATH alone, so it could pass a check that the
+    real lookup would not. A folder this cannot name makes the answer ``None``, which
+    refuses the call.
     """
-    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    try:
+        program = _windows_folders(("GetModuleFileNameW",))
+        system = _windows_folders(("GetSystemDirectoryW",))
+        windows = _windows_folders(("GetWindowsDirectoryW",))
+    except (OSError, AttributeError):
+        return None
+    if not (program and system and windows):
+        return None
     folders = [
-        os.path.dirname(sys.executable),
+        *program,
         os.getcwd(),
-        os.path.join(system_root, "System32"),
-        os.path.join(system_root, "System"),
-        system_root,
+        *system,
+        os.path.join(windows[0], "System"),
+        *windows,
         *os.environ.get("PATH", "").split(os.pathsep),
     ]
     for folder in folders:
