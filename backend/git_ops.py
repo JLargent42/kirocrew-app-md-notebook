@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -472,6 +473,10 @@ def _git_bin() -> str:
         return _git_bin_memo
     override = os.environ.get("MD_NOTEBOOK_GIT_BIN")
     if override:
+        if os.path.basename(override).lower() not in ("git", "git.exe"):
+            # The hook check runs ``git`` by name from the override's folder, so a file
+            # named otherwise would leave it listing hooks with some other git, or none.
+            raise GitError(f"MD_NOTEBOOK_GIT_BIN must name a file called git: {override}")
         if os.path.isfile(override) and os.access(override, os.X_OK):
             _git_bin_memo = override
             return override
@@ -614,7 +619,8 @@ def _hook_scan_env(env: dict[str, str], git: str) -> dict[str, str]:
     hook at all, which would leave every config-defined hook of the vault enabled
     for the call that follows. On POSIX the name is looked up on the child's PATH,
     so the trusted git's own folder leads it here; the real call keeps
-    :data:`TRUSTED_PATH` for git's helpers. On Windows it is looked up on this
+    :data:`TRUSTED_PATH` for git's helpers. On Windows it is looked up as
+    ``CreateProcess`` looks it up (:func:`_windows_child_git`), ending on this
     process's PATH, which :func:`_lead_process_path_with` has already led with
     that folder. Either way the lookup is checked to find *git* itself, and the
     call is refused when it would not.
@@ -624,9 +630,9 @@ def _hook_scan_env(env: dict[str, str], git: str) -> dict[str, str]:
         folder = os.path.dirname(git)
         search = os.pathsep.join(entry for entry in (folder, env.get("PATH", "")) if entry)
         scan_env["PATH"] = search
+        found = shutil.which("git", path=search)
     else:
-        search = os.environ.get("PATH", "")
-    found = shutil.which("git", path=search)
+        found = _windows_child_git()
     try:
         same = found is not None and os.path.samefile(found, git)
     except OSError:
@@ -637,6 +643,33 @@ def _hook_scan_env(env: dict[str, str], git: str) -> dict[str, str]:
             f"is not the trusted git ({git})"
         )
     return scan_env
+
+
+def _windows_child_git() -> Optional[str]:
+    """The ``git.exe`` Windows would start for a bare ``git``, in ``CreateProcess`` order.
+
+    A name with no folder is looked up in this interpreter's own folder, then this
+    process's working directory, then the system folders, and only then on this
+    process's PATH, whatever environment the child is given. ``shutil.which`` looks at
+    the working directory and PATH alone, so it could pass a check that the real lookup
+    would not.
+    """
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    folders = [
+        os.path.dirname(sys.executable),
+        os.getcwd(),
+        os.path.join(system_root, "System32"),
+        os.path.join(system_root, "System"),
+        system_root,
+        *os.environ.get("PATH", "").split(os.pathsep),
+    ]
+    for folder in folders:
+        if not folder:
+            continue
+        candidate = os.path.join(folder, "git.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 @dataclass

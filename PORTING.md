@@ -112,10 +112,17 @@ path serializes on, the patch-reaching facade `server.py` is over its four owner
 modules, and the reaper of the `tmp_pack_*` files a killed vault fetch leaves.
 The data home is the `KIROCREW_HOME` the gateway sets on every backend.
 
-Two behaviours are stricter than the built-in's. A note that is a hardlink, or
+Three behaviours are stricter than the built-in's. A note that is a hardlink, or
 not a regular file, reads as refused (access denied), where the built-in's read
 admitted a hardlink. A state file whose owner-only lockdown cannot be applied is
-not written, where the built-in warned and wrote it.
+not written, where the built-in warned and wrote it. And git gets the environment
+the gateway's chokepoint scrubs for every sandboxed child, which drops
+`SSH_AUTH_SOCK`: a backend the gateway runs inside its sandbox never had the
+variable, but one it runs unconfined (Windows, or an operator who opted into an
+unconfined run) did, so an `ssh://` vault that authenticates only through an
+ssh-agent socket no longer syncs there; a key file still works. An
+`MD_NOTEBOOK_GIT_BIN` override must name a file called `git` (`git.exe`), because
+the hook check runs git by name from that folder.
 
 ## Page: dashboard modules the bundle cannot import
 

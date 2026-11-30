@@ -107,6 +107,17 @@ async def test_a_hook_listing_refusal_runs_no_git(monkeypatch) -> None:
         await git_ops.run_git(["status"])
 
 
+def test_a_git_override_not_named_git_is_refused(monkeypatch, tmp_path) -> None:
+    """The hook check runs ``git`` by name from the override's folder, so the name must match."""
+    other = tmp_path / ("git-2.54.exe" if os.name == "nt" else "git-2.54")
+    other.write_bytes(b"")
+    other.chmod(0o755)
+    monkeypatch.setattr(git_ops, "_git_bin_memo", None)
+    monkeypatch.setenv("MD_NOTEBOOK_GIT_BIN", str(other))
+    with pytest.raises(git_ops.GitError, match="must name a file called git"):
+        git_ops._git_bin()
+
+
 def test_the_hook_listing_runs_the_trusted_git(tmp_path) -> None:
     """The listing runs ``git`` by name: it must find the git the call runs, or refuse."""
     git = shutil.which("git")
