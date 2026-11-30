@@ -2,6 +2,8 @@
 
 - No other module in ``backend/`` names ``kiro_crew``: the list of host names is
   one place (``_host.HOST_NAMES``), and ``PORTING.md`` documents each one.
+- Every one of them is public: the backend SDK, at the App Kit level that
+  publishes the names used, and the proxy signature check.
 - The pinned host provides every one of them.
 - A host that lacks one gets a backend that refuses to START, naming what is
   missing, rather than one that runs with a weaker fence than the built-in had.
@@ -19,6 +21,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,6 +58,36 @@ def test_the_bridge_imports_exactly_the_names_it_lists() -> None:
 
 def test_the_pinned_host_provides_every_name() -> None:
     assert _host.missing() == []
+
+
+def test_only_public_host_modules_are_reached() -> None:
+    """The backend SDK and the documented proxy check, never a private module."""
+    assert set(_host.HOST_NAMES) == {"kiro_crew.apps.backend_sdk", "kiro_crew.apps.proxy_auth"}
+
+
+def test_a_backend_sdk_below_the_level_counts_as_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A gateway whose backend SDK is older than the names used is refused, not half-used."""
+    names = {name: object() for name in _host.HOST_NAMES[_host.BACKEND_SDK]}
+    older = SimpleNamespace(SDK_LEVEL=_host.HOST_SDK_LEVEL - 1, **names)
+    monkeypatch.setattr(_host, "HOST_GAPS", [])
+    monkeypatch.setattr(_host.importlib, "import_module", lambda name: older)
+
+    assert _host._load(_host.BACKEND_SDK) is None
+    assert _host.missing() == [
+        f"kiro_crew.apps.backend_sdk at App Kit level {_host.HOST_SDK_LEVEL} "
+        f"(it has {_host.HOST_SDK_LEVEL - 1})"
+    ]
+
+
+def test_a_backend_sdk_name_the_host_lacks_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = {name: object() for name in _host.HOST_NAMES[_host.BACKEND_SDK]}
+    del names["run_sandboxed_async"]
+    host = SimpleNamespace(SDK_LEVEL=_host.HOST_SDK_LEVEL, **names)
+    monkeypatch.setattr(_host, "HOST_GAPS", [])
+    monkeypatch.setattr(_host.importlib, "import_module", lambda name: host)
+
+    assert _host._load(_host.BACKEND_SDK) is host
+    assert _host.missing() == ["kiro_crew.apps.backend_sdk.run_sandboxed_async"]
 
 
 def test_a_missing_host_module_raises_on_use() -> None:

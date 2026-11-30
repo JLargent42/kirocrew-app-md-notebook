@@ -15,7 +15,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Optional, TypeVar, cast
 
-from backend._host import platform_compat
+from backend._host import sdk
 from backend import git_ops
 from backend.server_http import ApiError
 
@@ -90,7 +90,7 @@ def _find_gh() -> Optional[str]:
             "/usr/bin/gh",
         ]
     )
-    if not override and platform_compat.IS_WINDOWS:
+    if not override and sdk.IS_WINDOWS:
         # None of the entries above can ever match on Windows, so gh-derived auth
         # was unavailable there however the user had logged in. Same rule, same
         # reason: fixed install roots only, never PATH.

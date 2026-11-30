@@ -423,14 +423,14 @@ async def test_duplicate_alias_keeps_cross_folder_read_and_sensitive_gate(
             alias.symlink_to(Path("..") / "One.md")
         except (OSError, NotImplementedError):
             pytest.skip("symlinks not supported on this platform/filesystem")
-        real_read = _mod.hooks.safe_read_file_bytes
+        real_read = _mod.read_bytes_nofollow
 
         def checked_read(path, *args, **kwargs):
             if refuse_read and Path(path).resolve() == target.resolve():
                 return None
             return real_read(path, *args, **kwargs)
 
-        monkeypatch.setattr(_mod.hooks, "safe_read_file_bytes", checked_read)
+        monkeypatch.setattr(_mod, "read_bytes_nofollow", checked_read)
         status, body = await client.post("/api/note/duplicate", {"path": "sub/Alias.md"})
         copy = root / "sub" / "Alias copy.md"
         if refuse_read:

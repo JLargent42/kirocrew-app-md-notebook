@@ -25,22 +25,23 @@ import base64
 import logging
 import os
 import re
+import shutil
+import subprocess
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator, Optional
 
-from backend._host import platform_compat
-from backend._host import git_config_hooks as _git_config_hooks
-from backend._host import git_tmp_packs as _git_tmp_packs
-from backend._host import git_worktree_scope as _git_worktree_scope
+from backend._host import sdk
+from backend._tmp_packs import reap_orphaned_tmp_packs
 
-ConfigHookScanError = _git_config_hooks.ConfigHookScanError
-config_hook_disable_args = _git_config_hooks.config_hook_disable_args
-reap_stale_tmp_packs = _git_tmp_packs.reap_stale_tmp_packs
-
-worktree_probe_failure_is_empty_scope = _git_worktree_scope.worktree_probe_failure_is_empty_scope
+GitHookScanError = sdk.GitHookScanError
+SandboxUnavailableError = sdk.SandboxUnavailableError
+git_hook_disable_args_async = sdk.git_hook_disable_args_async
+run_sandboxed_async = sdk.run_sandboxed_async
+trusted_git_bin = sdk.trusted_git_bin
+worktree_probe_failure_is_empty_scope = sdk.worktree_probe_failure_is_empty_scope
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,7 @@ def is_inflight_temp(path: str) -> bool:
 #: ``git <cmd> timed out after 30s`` on a host where nothing was actually wrong.
 #: The budget is doubled there so the app works unconfigured, with
 #: MDNB_GIT_TIMEOUT_SEC still overriding on either platform.
-_DEFAULT_GIT_TIMEOUT_SEC = 60 if platform_compat.IS_WINDOWS else 30
+_DEFAULT_GIT_TIMEOUT_SEC = 60 if sdk.IS_WINDOWS else 30
 GIT_TIMEOUT_SEC = int(os.environ.get("MDNB_GIT_TIMEOUT_SEC", _DEFAULT_GIT_TIMEOUT_SEC))
 GIT_NETWORK_TIMEOUT_SEC = int(os.environ.get("MDNB_GIT_NETWORK_TIMEOUT_SEC", 180))
 
@@ -139,7 +140,7 @@ class GitError(RuntimeError):
 #: reports a permission problem the operator does not have. Concretely, for a
 #: remote reachable only through a ``ProxyCommand`` in ``~/.ssh/config``, where
 #: the sandbox falls back to ``ssh -F /dev/null`` (a strict tier, or a config ssh
-#: would refuse there; see :mod:`kiro_crew.sandbox`), that config is discarded,
+#: would refuse there; the gateway's sandbox decides), that config is discarded,
 #: DNS then fails, and the whole diagnosis is one line above the tail:
 #:
 #:     ssh: Could not resolve hostname <host>: Name or service not known
@@ -301,6 +302,11 @@ _GIT_NEUTRALIZERS: list[tuple[str, str]] = [
     ("core.fsmonitor", "false"),
     ("core.hooksPath", os.devnull),
     ("credential.helper", ""),
+    # The sandbox's environment scrub drops ``GIT_ASKPASS``, which ``run_git`` sets
+    # empty, and git then falls back to the vault's ``core.askPass``. An empty value
+    # here keeps git from running any askpass program; GIT_TERMINAL_PROMPT=0 stops
+    # the prompt itself.
+    ("core.askPass", ""),
     ("core.sshCommand", "ssh"),
     # A repo that sets commit.gpgSign=true plus a malicious gpg.program would
     # run that program when the app commits during sync. Signing is never wanted
@@ -444,7 +450,7 @@ def _trusted_git_bin_dirs() -> tuple[str, ...]:
     Windows resolves ``/usr/bin`` against the current drive, to a folder any
     local account can create, which would be tried before Git for Windows.
     """
-    if platform_compat.IS_WINDOWS:
+    if sdk.IS_WINDOWS:
         return tuple(d for d in _GIT_BIN_DIRS if not d.startswith("/"))
     return _GIT_BIN_DIRS
 
@@ -452,22 +458,38 @@ def _trusted_git_bin_dirs() -> tuple[str, ...]:
 def _git_bin() -> str:
     """Absolute path to a trusted ``git``, resolved once. Fails closed.
 
-    Only the trusted system directories above are searched — never ``PATH`` —
-    so a planted binary in a workspace-writable PATH entry cannot win. The
-    Windows entries cover both the machine-wide and the per-user
-    Git-for-Windows install roots, which the manifest's Windows declaration makes
-    a real user path rather than a CI convenience.
-    Fails closed if git is not found in a trusted location.
+    First the gateway's own lookup (the backend SDK's ``trusted_git_bin``: its
+    fixed system directories and Git for Windows' machine-wide roots), then the
+    fixed install locations above, which add the per-user Git-for-Windows install,
+    a 64-bit Git under a 32-bit host and the Homebrew prefixes. ``PATH`` is never
+    searched, so a planted binary in a workspace-writable PATH entry cannot win.
+    The Windows entries are a real user path rather than a CI convenience: the
+    manifest declares Windows. Fails closed if git is not found in a trusted
+    location.
     """
     global _git_bin_memo
     if _git_bin_memo is not None:
         return _git_bin_memo
     override = os.environ.get("MD_NOTEBOOK_GIT_BIN")
     if override:
+        if not os.path.isabs(override) or os.path.basename(override).lower() not in (
+            "git",
+            "git.exe",
+        ):
+            # The hook check runs ``git`` by name from the override's folder, so a file
+            # named otherwise would leave it listing hooks with some other git, or none;
+            # and a relative path would resolve against the vault in the child.
+            raise GitError(
+                f"MD_NOTEBOOK_GIT_BIN must be an absolute path to a file called git: {override}"
+            )
         if os.path.isfile(override) and os.access(override, os.X_OK):
             _git_bin_memo = override
             return override
         raise GitError(f"MD_NOTEBOOK_GIT_BIN is not an executable file: {override}")
+    found = trusted_git_bin()
+    if found:
+        _git_bin_memo = found
+        return found
     trusted_dirs = _trusted_git_bin_dirs()
     for directory in trusted_dirs:
         for name in ("git", "git.exe"):
@@ -482,7 +504,7 @@ def _git_bin() -> str:
         " On Windows, install Git for Windows (winget install --id Git.Git) in its "
         "default location, or set MD_NOTEBOOK_GIT_BIN to git.exe. PATH is "
         "deliberately not consulted, so a git only PATH knows about is not used."
-        if platform_compat.IS_WINDOWS
+        if sdk.IS_WINDOWS
         else ""
     )
     raise GitError(
@@ -512,13 +534,24 @@ async def run_git(
 ) -> tuple[int, str, str]:
     """Run a git command. Returns (returncode, stdout, stderr).
 
-    Never runs through a shell, so no argument can be interpreted as one.
+    Never runs through a shell, so no argument can be interpreted as one. Every
+    git this app runs, and the git that lists the vault's config-defined hooks
+    first, starts through the gateway's sandbox chokepoint (the backend SDK's
+    ``run_sandboxed_async`` and ``git_hook_disable_args_async``, ``standard``
+    tier) with its environment scrubbed. Inside the gateway's own sandbox, which
+    a spawned backend already runs in, that chokepoint confines the child within
+    the same boundary and records the spawn. On a host with no sandbox backend
+    the gateway's policy decides: Windows, or an operator who opted in, runs the
+    child unconfined and audited; anywhere else the spawn is refused, and so is
+    this call.
 
     ``errors`` is ``"replace"`` for display-bound output. A caller whose
     stdout names a filesystem path fed to an ``os`` call passes
     ``"surrogateescape"`` so non-UTF-8 path bytes round-trip through
-    ``os.fsencode`` (see :func:`kiro_crew.subprocess_utf8.utf8_path_stdout`).
+    ``os.fsencode``.
     """
+    git = _git_bin()
+    _lead_process_path_with(git)
     env = {
         **os.environ,
         # Keep git non-interactive: a credential prompt in a background process
@@ -535,62 +568,147 @@ async def run_git(
         env["PATH"] = TRUSTED_PATH
     # A hook defined in config (`hook.<name>.command`, git 2.54+) is not reached by the
     # `core.hooksPath` pin above, and its name is the vault's choice, so each one git can
-    # see is disabled by name. See `kiro_crew.git_config_hooks`.
+    # see is disabled by name, as listed by a git inside the sandbox.
+    scan_env = _hook_scan_env(env, git)
     try:
-        hook_off = await asyncio.to_thread(
-            config_hook_disable_args,
-            cwd if cwd is not None else os.getcwd(),
-            git=_git_bin(),
-            env=env,
+        hook_off = await git_hook_disable_args_async(
+            cwd if cwd is not None else os.getcwd(), env=scan_env
         )
-    except ConfigHookScanError as exc:
+    except GitHookScanError as exc:
         raise GitError(str(exc)) from exc
-    proc = await asyncio.create_subprocess_exec(
-        _git_bin(),
-        *hook_off,
-        *_pack_program_args(args),
-        cwd=cwd,
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        start_new_session=platform_compat.IS_POSIX,
-        creationflags=platform_compat.CREATE_NEW_PROCESS_GROUP,
-    )
+    except SandboxUnavailableError as exc:
+        raise GitError(f"git {args[0]} was not run: {exc}") from exc
+    argv = [git, *hook_off, *_pack_program_args(args)]
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        # Git may have spawned ssh, credential helpers or git-remote-* children
-        # that inherited its PIPE handles. Kill the whole isolated process tree
-        # and use the shared bounded reap, so cleanup cannot turn this timeout
-        # into an unbounded wait for a surviving helper's EOF.
-        await platform_compat.kill_and_reap(proc)
+        # On a timeout or a cancellation the chokepoint kills git's whole tree (ssh,
+        # credential helpers and git-remote-* it spawned hold its pipes) and reaps
+        # it before raising. The cancellation matters as much as the timeout:
+        # shutdown cancels the background syncer mid-``sync``, and a ``git merge``
+        # still rewriting the working tree after ``vault_write_lock`` releases
+        # would overlap the restarted note writers.
+        done = await run_sandboxed_async(argv, env=env, cwd=cwd, timeout=timeout)
+    except subprocess.TimeoutExpired:
         raise GitError(f"git {args[0]} timed out after {timeout}s") from None
-    except asyncio.CancelledError:
-        # Shutdown cancels the background syncer mid-``sync`` (see
-        # ``syncer.stop_syncer``), and this child is deliberately session-
-        # detached, so a bare re-raise would leave a ``git merge`` still
-        # rewriting the working tree AFTER ``vault_write_lock`` releases —
-        # restarted note writers would then overlap an orphaned merge and
-        # corrupt the tree/index. Kill and reap the whole isolated tree BEFORE
-        # propagating. The reap runs as a shielded task and is awaited to
-        # completion even if this frame is cancelled again mid-cleanup, so a
-        # second cancellation cannot re-orphan the child; then the original
-        # cancellation is propagated.
-        reap = asyncio.ensure_future(platform_compat.kill_and_reap(proc))
-        while not reap.done():
-            try:
-                await asyncio.shield(reap)
-            except asyncio.CancelledError:
-                # Re-cancelled while reaping — keep waiting for the reap itself,
-                # which is bounded by its own timeout, rather than abandoning it.
-                continue
-        raise
-    stdout = out.decode("utf-8", errors)
-    stderr = err.decode("utf-8", "replace")
-    if check and proc.returncode != 0:
+    except SandboxUnavailableError as exc:
+        raise GitError(f"git {args[0]} was not run: {exc}") from exc
+    stdout = done.stdout.decode("utf-8", errors)
+    stderr = done.stderr.decode("utf-8", "replace")
+    if check and done.returncode != 0:
         detail = _failure_detail(stderr)
-        raise GitError(f"git {args[0]} failed ({proc.returncode}): {detail}")
-    return proc.returncode or 0, stdout, stderr
+        raise GitError(f"git {args[0]} failed ({done.returncode}): {detail}")
+    return done.returncode or 0, stdout, stderr
+
+
+def _lead_process_path_with(git: str) -> None:
+    """On Windows, put *git*'s folder at the front of this process's own PATH, once.
+
+    Windows looks a child up on the PARENT's PATH, whatever environment the child
+    is given, and the hook listing (:func:`_hook_scan_env`) runs ``git`` by name.
+    A per-user Git for Windows install need not be on the gateway's PATH at all.
+    The folder is the trusted git's own fixed install location, the one this app
+    runs git from. POSIX reads the child's PATH instead, so nothing changes there.
+    """
+    if os.name == "posix":
+        return
+    folder = os.path.dirname(git)
+    current = os.environ.get("PATH", "")
+    if os.path.normcase(current.split(os.pathsep, 1)[0]) != os.path.normcase(folder):
+        os.environ["PATH"] = os.pathsep.join(entry for entry in (folder, current) if entry)
+
+
+def _hook_scan_env(env: dict[str, str], git: str) -> dict[str, str]:
+    """The environment the hook listing runs under, in which a bare ``git`` is *git*.
+
+    The backend SDK's listing takes no git path: it runs ``git`` by name. Listed by
+    another git the names could differ, and a ``git`` that is not found lists no
+    hook at all, which would leave every config-defined hook of the vault enabled
+    for the call that follows. On POSIX the name is looked up on the child's PATH,
+    so the trusted git's own folder leads it here; the real call keeps
+    :data:`TRUSTED_PATH` for git's helpers. On Windows it is looked up as
+    ``CreateProcess`` looks it up (:func:`_windows_child_git`), ending on this
+    process's PATH, which :func:`_lead_process_path_with` has already led with
+    that folder. Either way the lookup is checked to find *git* itself, and the
+    call is refused when it would not.
+    """
+    scan_env = dict(env)
+    if os.name == "posix":
+        folder = os.path.dirname(git)
+        search = os.pathsep.join(entry for entry in (folder, env.get("PATH", "")) if entry)
+        scan_env["PATH"] = search
+        found = shutil.which("git", path=search)
+    else:
+        found = _windows_child_git()
+    try:
+        same = found is not None and os.path.samefile(found, git)
+    except OSError:
+        same = False
+    if not same:
+        raise GitError(
+            f"git was not run: the git its hook check would run ({found or 'none'}) "
+            f"is not the trusted git ({git})"
+        )
+    return scan_env
+
+
+def _windows_folders(names: tuple[str, ...]) -> list[str]:
+    """The folders the Win32 calls *names* answer, each one that answered.
+
+    ``GetModuleFileNameW`` names this process's own program file, which under a venv
+    is the base interpreter its ``python.exe`` redirector started, not
+    ``sys.executable``; ``GetSystemDirectoryW`` and ``GetWindowsDirectoryW`` name the
+    system folders without trusting ``%SystemRoot%``, which a user's environment can
+    set.
+    """
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    out: list[str] = []
+    for name in names:
+        buf = ctypes.create_unicode_buffer(32768)
+        if name == "GetModuleFileNameW":
+            size = kernel32.GetModuleFileNameW(None, buf, len(buf))
+            value = os.path.dirname(buf.value) if size else ""
+        else:
+            size = getattr(kernel32, name)(buf, len(buf))
+            value = buf.value if size else ""
+        if value:
+            out.append(value)
+    return out
+
+
+def _windows_child_git() -> Optional[str]:
+    """The ``git.exe`` Windows would start for a bare ``git``, in ``CreateProcess`` order.
+
+    A name with no folder is looked up in the folder of the program this process runs,
+    then this process's working directory, then the system folders, and only then on
+    this process's PATH, whatever environment the child is given. ``shutil.which``
+    looks at the working directory and PATH alone, so it could pass a check that the
+    real lookup would not. A folder this cannot name makes the answer ``None``, which
+    refuses the call.
+    """
+    try:
+        program = _windows_folders(("GetModuleFileNameW",))
+        system = _windows_folders(("GetSystemDirectoryW",))
+        windows = _windows_folders(("GetWindowsDirectoryW",))
+    except (ImportError, OSError, AttributeError):
+        return None
+    if not (program and system and windows):
+        return None
+    folders = [
+        *program,
+        os.getcwd(),
+        *system,
+        os.path.join(windows[0], "System"),
+        *windows,
+        *os.environ.get("PATH", "").split(os.pathsep),
+    ]
+    for folder in folders:
+        if not folder:
+            continue
+        candidate = os.path.join(folder, "git.exe")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 @dataclass
@@ -1137,8 +1255,8 @@ async def repo_supplied_driver(dir_: str) -> str:
             if scope == "--worktree":
                 # Probe-first, classify after: git creates config.worktree
                 # lazily, so a probe that failed on a genuinely ABSENT file is
-                # the empty scope, not an unreadable one (the shared decision
-                # in kiro_crew.git_worktree_scope). The classification stats
+                # the empty scope, not an unreadable one (the gateway's shared
+                # decision, through the backend SDK). The classification stats
                 # the filesystem, so it runs off the event loop.
                 # surrogateescape: this answer is handed to the classifier's
                 # ``os.lstat``, so a non-UTF-8 byte in the real path must
@@ -1371,7 +1489,7 @@ async def sync(
         # later sync; `finally` keeps the sweep running on the cycles that
         # time out, which are the ones that orphan. Off the loop because it
         # walks a directory a network vault can stall on.
-        await asyncio.to_thread(reap_stale_tmp_packs, dir_)
+        await asyncio.to_thread(reap_orphaned_tmp_packs, dir_)
     _, remote_oid_out, _ = await run_git(["rev-parse", "FETCH_HEAD"], dir_)
     remote_oid = remote_oid_out.strip()
     _, local_oid_out, _ = await run_git(["rev-parse", "HEAD"], dir_)

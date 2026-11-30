@@ -12,6 +12,15 @@
 * ``_floor_monkeypatch`` is the floor's own ``MonkeyPatch``, as in Kiro Crew's
   suite: a test that calls ``monkeypatch.undo()`` must not put the real paths
   back for the rest of the test.
+* Every test runs as the backend the gateway spawns: ``KIROCREW_APP_NAME`` is
+  ``md-notebook``, the name the backend SDK's audit writer attributes rows to.
+* Every spawn through the gateway's sandbox chokepoint (each git call) takes its
+  no-backend path with the operator's permission: unconfined, env-scrubbed and
+  audited, as on Windows. On a real host the backend itself runs inside the
+  gateway's sandbox, where the chokepoint passes each git through within that
+  boundary instead of building a fresh sandbox per call; the sandbox is Kiro
+  Crew's own and tested there. Building one per git call, as an unsandboxed test
+  process otherwise would, costs minutes on a macOS runner.
 """
 
 from __future__ import annotations
@@ -105,5 +114,21 @@ def _isolated_home(tmp_path: Path, _floor_monkeypatch: pytest.MonkeyPatch) -> Pa
     home = tmp_path / "kirocrew-home"
     _floor_monkeypatch.setenv("KIROCREW_HOME", str(home))
     _floor_monkeypatch.setenv("KIROCREW_WORKSPACE", str(tmp_path / "kirocrew-workspace"))
+    _floor_monkeypatch.setenv("KIROCREW_APP_NAME", "md-notebook")
     _floor_monkeypatch.delenv("MD_NOTEBOOK_HOME", raising=False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def _spawns_run_unconfined(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every spawn through the sandbox chokepoint takes its permitted no-backend path.
+
+    Pinned through the seams Kiro Crew's own suite pins them with: no backend
+    (``detect_backend``), and ``agent.sandbox_allow_unsandboxed_exec`` granted
+    (``_allow_unsandboxed_exec``), which only decides what happens without one. See the
+    module docstring for why the suite does not build a sandbox per git call.
+    """
+    from kiro_crew import sandbox
+
+    _floor_monkeypatch.setattr(sandbox, "detect_backend", lambda *_a, **_k: "none")
+    _floor_monkeypatch.setattr(sandbox, "_allow_unsandboxed_exec", lambda: True)

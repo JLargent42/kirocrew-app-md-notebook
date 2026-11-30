@@ -4,48 +4,148 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import subprocess
 import time
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from backend import git_ops
 
 
+def _sandboxed_git(monkeypatch, run) -> list[dict]:
+    """Route ``run_git`` to *run* in place of the backend SDK's sandboxed spawn.
+
+    The hook listing answers no hooks and the trusted-git check passes, so the
+    call under test is the one ``run_sandboxed_async`` would start. Returns the
+    keyword arguments of every spawn, with its argv under ``"argv"``.
+    """
+    spawns: list[dict] = []
+
+    async def fake_run(argv, **kwargs):
+        spawns.append({"argv": argv, **kwargs})
+        return await run(argv, **kwargs)
+
+    async def no_hooks(cwd, **kwargs):
+        return ["-c", "submodule.recurse=false"]
+
+    monkeypatch.setattr(git_ops, "_git_bin", lambda: "/usr/bin/git")
+    monkeypatch.setattr(git_ops, "_lead_process_path_with", lambda git: None)
+    monkeypatch.setattr(git_ops, "_hook_scan_env", lambda env, git: dict(env))
+    monkeypatch.setattr(git_ops, "git_hook_disable_args_async", no_hooks)
+    monkeypatch.setattr(git_ops, "run_sandboxed_async", fake_run)
+    return spawns
+
+
 @pytest.mark.asyncio
-async def test_run_git_tree_kills_and_reaps_after_a_timeout(monkeypatch) -> None:
-    """A timed-out Git tree is cleaned through the bounded shared primitive."""
-    communicate = MagicMock(return_value=_communicate_result())
-    proc = SimpleNamespace(communicate=communicate)
-    spawn = AsyncMock(return_value=proc)
-    reap = AsyncMock()
-    monkeypatch.setattr(git_ops.asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(git_ops.platform_compat, "kill_and_reap", reap)
-    monkeypatch.setattr(git_ops, "_git_bin", lambda: "git")
+async def test_run_git_goes_through_the_sandbox_with_its_hooks_off(monkeypatch) -> None:
+    """Every git call is the backend SDK's sandboxed spawn, hook overrides first."""
 
-    async def _timeout(awaitable, timeout):
-        assert timeout == 7
-        # wait_for owns and cancels this first communicate coroutine on a real
-        # timeout. Close it here so the test injects that state without a clock.
-        awaitable.close()
-        raise asyncio.TimeoutError
+    async def ok(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, b"main\n", b"")
 
-    monkeypatch.setattr(git_ops.asyncio, "wait_for", _timeout)
+    spawns = _sandboxed_git(monkeypatch, ok)
+
+    code, out, _ = await git_ops.run_git(["fetch", "origin"], "/vault", timeout=9)
+
+    assert (code, out) == (0, "main\n")
+    (spawn,) = spawns
+    assert spawn["argv"] == [
+        "/usr/bin/git",
+        "-c",
+        "submodule.recurse=false",
+        "fetch",
+        "--upload-pack=git-upload-pack",
+        "origin",
+    ]
+    assert spawn["cwd"] == "/vault"
+    assert spawn["timeout"] == 9
+    assert spawn["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_run_git_reports_a_sandbox_timeout_as_a_git_timeout(monkeypatch) -> None:
+    """The chokepoint kills and reaps the tree on a timeout; the caller gets a GitError."""
+
+    async def times_out(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    _sandboxed_git(monkeypatch, times_out)
 
     with pytest.raises(git_ops.GitError, match="git status timed out after 7s"):
         await git_ops.run_git(["status"], timeout=7)
 
-    reap.assert_awaited_once_with(proc)
-    assert communicate.call_count == 1
-    spawn_kwargs = spawn.await_args.kwargs
-    assert spawn_kwargs["start_new_session"] is git_ops.platform_compat.IS_POSIX
-    assert spawn_kwargs["creationflags"] == git_ops.platform_compat.CREATE_NEW_PROCESS_GROUP
+
+@pytest.mark.asyncio
+async def test_run_git_refuses_when_the_host_cannot_sandbox_git(monkeypatch) -> None:
+    """No sandbox, no git: the refusal surfaces as a GitError, never an unsandboxed run."""
+
+    async def refused(argv, **kwargs):
+        raise git_ops.SandboxUnavailableError("no sandbox backend", "no_backend", "")
+
+    _sandboxed_git(monkeypatch, refused)
+
+    with pytest.raises(git_ops.GitError, match="git status was not run: no sandbox backend"):
+        await git_ops.run_git(["status"])
 
 
-async def _communicate_result() -> tuple[bytes, bytes]:
-    """Coroutine closed by the deterministic wait_for timeout double."""
-    return b"", b""
+@pytest.mark.asyncio
+async def test_a_hook_listing_refusal_runs_no_git(monkeypatch) -> None:
+    """A vault whose hook names cannot be listed safely never gets the real call."""
+
+    async def never(argv, **kwargs):
+        raise AssertionError("git ran although its hooks could not be listed")
+
+    _sandboxed_git(monkeypatch, never)
+
+    async def unlistable(cwd, **kwargs):
+        raise git_ops.GitHookScanError("too many hook names")
+
+    monkeypatch.setattr(git_ops, "git_hook_disable_args_async", unlistable)
+
+    with pytest.raises(git_ops.GitError, match="too many hook names"):
+        await git_ops.run_git(["status"])
+
+
+def test_a_git_override_not_named_git_is_refused(monkeypatch, tmp_path) -> None:
+    """The hook check runs ``git`` by name from the override's folder, so the name must match."""
+    other = tmp_path / ("git-2.54.exe" if os.name == "nt" else "git-2.54")
+    other.write_bytes(b"")
+    other.chmod(0o755)
+    monkeypatch.setattr(git_ops, "_git_bin_memo", None)
+    monkeypatch.setenv("MD_NOTEBOOK_GIT_BIN", str(other))
+    with pytest.raises(git_ops.GitError, match="absolute path to a file called git"):
+        git_ops._git_bin()
+
+
+def test_a_relative_git_override_is_refused(monkeypatch) -> None:
+    """A relative override would resolve against the vault in the child, not here."""
+    monkeypatch.setattr(git_ops, "_git_bin_memo", None)
+    monkeypatch.setenv("MD_NOTEBOOK_GIT_BIN", "git")
+    with pytest.raises(git_ops.GitError, match="absolute path to a file called git"):
+        git_ops._git_bin()
+
+
+def test_the_hook_listing_runs_the_trusted_git(tmp_path) -> None:
+    """The listing runs ``git`` by name: it must find the git the call runs, or refuse."""
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("no git on this host")
+    git = os.path.realpath(git)
+    env = {"PATH": str(tmp_path)}
+
+    scan_env = git_ops._hook_scan_env(env, git)
+
+    if os.name == "posix":
+        assert scan_env["PATH"].split(os.pathsep)[0] == os.path.dirname(git)
+    found = shutil.which("git", path=scan_env["PATH"] if os.name == "posix" else None)
+    assert found is not None and os.path.samefile(found, git)
+    # A trusted git the lookup cannot reach is refused, never listed by another git.
+    elsewhere = tmp_path / "bin" / ("git.exe" if os.name == "nt" else "git-other")
+    elsewhere.parent.mkdir()
+    elsewhere.write_bytes(b"")
+    with pytest.raises(git_ops.GitError, match="is not the trusted git"):
+        git_ops._hook_scan_env(env, str(elsewhere))
 
 
 # ---------------------------------------------------------------------------
@@ -177,12 +277,11 @@ def test_empty_stderr_does_not_raise_inside_the_message_builder():
 @pytest.mark.asyncio
 async def test_run_git_reports_the_transport_cause_on_a_failed_fetch(monkeypatch) -> None:
     """End to end through ``run_git``: the raised ``GitError`` names the cause."""
-    proc = SimpleNamespace(
-        communicate=MagicMock(return_value=_stderr_result(_SSH_RESOLVE_FAILURE)),
-        returncode=128,
-    )
-    monkeypatch.setattr(git_ops.asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
-    monkeypatch.setattr(git_ops, "_git_bin", lambda: "git")
+
+    async def fails(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 128, b"", _SSH_RESOLVE_FAILURE.encode())
+
+    _sandboxed_git(monkeypatch, fails)
 
     with pytest.raises(git_ops.GitError) as excinfo:
         await git_ops.run_git(["fetch", "--prune", "origin"])
@@ -191,43 +290,22 @@ async def test_run_git_reports_the_transport_cause_on_a_failed_fetch(monkeypatch
     assert "failed (128)" in str(excinfo.value)
 
 
-async def _stderr_result(text: str) -> tuple[bytes, bytes]:
-    """A communicate() result whose stderr is *text* and whose exit code is non-zero."""
-    return b"", text.encode()
-
-
 @pytest.mark.asyncio
-async def test_run_git_tree_kills_and_reaps_on_cancellation(monkeypatch) -> None:
-    """A shutdown that cancels run_git reaps the detached child BEFORE propagating.
+async def test_run_git_cancellation_propagates_from_the_sandboxed_spawn(monkeypatch) -> None:
+    """A shutdown that cancels run_git propagates the cancellation unchanged.
 
-    The child is session-detached, so if cancellation propagated without the
-    reap the ``git merge`` would keep rewriting the working tree after
-    ``vault_write_lock`` releases and a restarted writer would overlap it. The
-    reap must run and be awaited, and the original ``CancelledError`` must still
-    propagate so the caller's cancellation semantics are unchanged.
+    The chokepoint kills and reaps the child's whole tree before it re-raises (a
+    ``git merge`` must not keep rewriting the working tree after
+    ``vault_write_lock`` releases); ``run_git`` adds nothing that could swallow it.
     """
-    communicate = MagicMock(return_value=_communicate_result())
-    proc = SimpleNamespace(communicate=communicate)
-    spawn = AsyncMock(return_value=proc)
-    reap = AsyncMock()
-    monkeypatch.setattr(git_ops.asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(git_ops.platform_compat, "kill_and_reap", reap)
-    monkeypatch.setattr(git_ops, "_git_bin", lambda: "git")
 
-    async def _cancelled(awaitable, timeout):
-        # wait_for owns and cancels the communicate coroutine when the task is
-        # cancelled. Close it here, then surface the cancellation run_git must
-        # handle without a real event-loop shutdown.
-        awaitable.close()
+    async def cancelled(argv, **kwargs):
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(git_ops.asyncio, "wait_for", _cancelled)
+    _sandboxed_git(monkeypatch, cancelled)
 
     with pytest.raises(asyncio.CancelledError):
         await git_ops.run_git(["merge", "--no-edit", "FETCH_HEAD"], timeout=7)
-
-    reap.assert_awaited_once_with(proc)
-    assert communicate.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -239,7 +317,7 @@ async def test_sync_reaps_stale_tmp_packs_when_the_fetch_times_out(monkeypatch, 
     ``GitError`` through; a pack younger than the threshold may belong to a live
     fetch and is left alone.
     """
-    from kiro_crew.git_tmp_packs import TMP_PACK_MAX_AGE_S
+    from backend._tmp_packs import TMP_PACK_MAX_AGE_S
 
     vault = tmp_path / "vault"
     pack_dir = vault / ".git" / "objects" / "pack"

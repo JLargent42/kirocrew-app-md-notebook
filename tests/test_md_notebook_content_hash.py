@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from md_notebook_helpers import _seed_template  # noqa: F401 - fixture
 from md_notebook_helpers import fixtures_fixture  # noqa: F401 - fixture
-from md_notebook_helpers import _clone, signed_client
+from md_notebook_helpers import _clone, set_windows, signed_client
 
 
 def _sha256(data: bytes) -> str:
@@ -255,7 +255,7 @@ async def test_contended_retry_rechecks_the_hash(fixtures, token) -> None:
         if token:
             payload[token] = read["contentHash"]
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(_mod.platform_compat, "IS_WINDOWS", True)
+            set_windows(mp, True)
             mp.setattr(_mod, "_SAVE_BACKOFF_SECONDS", 0.0)
             mp.setattr(_mod.os, "replace", contended_then_edited)
             status, body = await client.put("/api/note", payload)

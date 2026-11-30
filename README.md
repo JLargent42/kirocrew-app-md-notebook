@@ -200,7 +200,7 @@ layout:
 | Path | What it is |
 |---|---|
 | `app.json` | The manifest |
-| `backend/` | The backend (aiohttp, run by the gateway with its own Python); `backend/_host.py` is the one place it uses Kiro Crew's own code |
+| `backend/` | The backend (aiohttp, run by the gateway with its own Python); `backend/_host.py` is the one place it reaches Kiro Crew, through the public backend SDK |
 | `ui/src/`, `ui/dist/index.mjs` | The page, and the committed bundle the gateway serves (no build step at install) |
 | `ui/i18n/` | The page's strings in the twelve languages Kiro Crew ships |
 | `tests/`, `ui/tests/` | Backend and page tests |

@@ -11,23 +11,16 @@ named for ``server``. The locks that serialize a read-modify-write of these file
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import os
-import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
-from backend._host import atomic_write as _atomic_write
-from backend._host import config_paths as _config_paths
-from backend._host import platform_compat as _platform_compat
+from backend._host import sdk
 
-refuse_linked_parent = _atomic_write.refuse_linked_parent
-replace_with_retry = _atomic_write.replace_with_retry
-config_dir = _config_paths.config_dir
-
-restrict_to_owner = _platform_compat.restrict_to_owner
+atomic_write = sdk.atomic_write
+restrict_to_owner = sdk.restrict_to_owner
 
 #: The logger ``server`` and its owners share, named for ``server``. A literal rather than
 #: ``__name__``: the gateway runs ``server`` as ``__main__``, and the mirror needs the
@@ -56,14 +49,27 @@ _APP_STATE_PARTS = ("apps", "md-notebook", "data", "state")
 _HOME: Optional[Path] = None
 
 
+def crew_home() -> Path:
+    """The active Kiro Crew data home, resolved on every call.
+
+    ``KIROCREW_HOME``, which the gateway sets on every backend it spawns (App Kit
+    ``api-reference.md``, "Backend Environment Variables"), and the default
+    ``~/.kiro/crew`` when it is unset. Never resolved at import time: a pod, the
+    legacy-home migration or the test-isolation fixture can change the variable
+    after this module is imported.
+    """
+    override = os.environ.get("KIROCREW_HOME", "").strip()
+    base = Path(override).expanduser() if override else Path.home() / ".kiro" / "crew"
+    return base.resolve()
+
+
 def _default_home() -> Path:
     """The app's data root under the active Kiro Crew home.
 
-    ``config_dir()`` follows ``KIROCREW_HOME`` (default ``~/.kiro/crew``), so an
+    :func:`crew_home` follows ``KIROCREW_HOME`` (default ``~/.kiro/crew``), so an
     isolated dev instance (``KIROCREW_HOME=.kirocrew-dev``) keeps its own vaults
     instead of loading — and editing — the production notes. ``MD_NOTEBOOK_HOME``
-    still wins when set. Falls back to the default root when run outside the
-    package. Mirrors ``code_review_sage``'s ``crew_home()``.
+    still wins when set. Mirrors ``code_review_sage``'s ``crew_home()``.
     """
     env = os.environ.get("MD_NOTEBOOK_HOME")
     if env:
@@ -77,27 +83,14 @@ def _crew_data_home() -> Path:
 
     The clone tree's default root. The state files are NOT here: they live in
     :func:`_staging_dir`, a masked directory under the app's own data directory. Older
-    builds kept them elsewhere; ``md_notebook_state`` moves them in.
+    builds kept them elsewhere; the gateway moves them in.
     """
-    # config_dir is imported at module scope but CALLED here (lazily) — issue
-    # #874 forbids resolving the data home at import time, not importing the
-    # resolver. It honors KIROCREW_HOME on every call.
-    try:
-        base = config_dir()
-    except Exception:
-        override = os.environ.get("KIROCREW_HOME")
-        base = Path(override) if override else Path.home() / ".kiro" / "crew"
-    return base / "workspace" / APP_NAME
+    return crew_home() / "workspace" / APP_NAME
 
 
 def _app_state_dir() -> Path:
     """``<crew-home>/apps/md-notebook/data/state``, resolved on every call."""
-    try:
-        base = config_dir()
-    except Exception:
-        override = os.environ.get("KIROCREW_HOME")
-        base = Path(override) if override else Path.home() / ".kiro" / "crew"
-    return base.joinpath(*_APP_STATE_PARTS)
+    return crew_home().joinpath(*_APP_STATE_PARTS)
 
 
 def _home() -> Path:
@@ -190,42 +183,19 @@ def _staging_dir() -> Path:
 
 
 def _write_state_staged_sync(target: Path, content: str, *, fsync_file: bool = False) -> None:
-    """Publish *content* onto *target*, a name inside :func:`_staging_dir`.
+    """Publish *content* onto *target*, a name inside :func:`_staging_dir`, owner-only.
 
-    It stages the temp in the same directory
-    (0600 from ``mkstemp`` before any byte; owner-only DACL on Windows, warn-not-fail)
-    and renames it onto *target*. On failure the temp is removed; a removal that itself
-    fails leaves the orphan inside the mask.
+    The backend SDK's ``atomic_write`` with ``restrict_to_owner=True``: it refuses a
+    planted link or junction in the target's parents BEFORE it creates any of them
+    (creating them would walk through the link and build the tree under its target, so
+    the token could land outside the sensitive-path fence), stages a unique temp in the
+    same directory, so the temp is masked too and the publish stays on one mount point,
+    locks that temp down to its owner before any byte lands (0600 on POSIX, an
+    owner-only DACL on Windows), and replaces *target* with the gateway's Windows
+    sharing-violation retry. It raises rather than publish a state file it could not
+    lock down, and a failed write leaves no temp behind.
     """
-    state = target.parent
-    # The planted-link refusal atomic_write(restrict_to_owner=True) enforces, checked
-    # BEFORE any mkdir (mkdir walks THROUGH a planted link and would build the tree under
-    # its target), so the token cannot land outside the sensitive-path fence.
-    refuse_linked_parent(target)
-    state.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(state), suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        try:
-            restrict_to_owner(tmp)
-        except OSError:
-            logger.warning(
-                "SECURITY: could not restrict a staged state temp to owner-only", exc_info=True
-            )
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fd = -1
-            fh.write(content)
-            if fsync_file:
-                fh.flush()
-                os.fsync(fh.fileno())
-        replace_with_retry(tmp, target)
-    except BaseException:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            tmp.unlink()
-        raise
+    atomic_write(target, content, fsync=fsync_file, restrict_to_owner=True)
 
 
 def _write_vaults_sync(vaults: list[dict[str, Any]]) -> None:
@@ -264,9 +234,9 @@ def _write_pat_sync(pat: str) -> None:
     # a failure partway (a full disk is the realistic one) would lose a valid
     # credential — and a temp staged BESIDE the target would hold the real PAT
     # bytes at a name the sandbox's leaf masks do not cover (see _staging_dir).
-    # The temp is 0600 from mkstemp on POSIX and owner-only-DACL'd on Windows
-    # before any payload byte, warn-not-fail; written 0600 and never echoed
-    # back (only a boolean).
+    # The temp is owner-only (0600 on POSIX, an owner-only DACL on Windows)
+    # before any payload byte, and the write is refused when that cannot be
+    # applied; the token is never echoed back (only a boolean).
     _write_state_staged_sync(_pat_file(), pat, fsync_file=True)
 
 
