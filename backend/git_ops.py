@@ -34,7 +34,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator, Optional
 
 from backend._host import sdk
-from backend._tmp_packs import reap_stale_tmp_packs
+from backend._tmp_packs import reap_orphaned_tmp_packs
 
 GitHookScanError = sdk.GitHookScanError
 SandboxUnavailableError = sdk.SandboxUnavailableError
@@ -1489,7 +1489,7 @@ async def sync(
         # later sync; `finally` keeps the sweep running on the cycles that
         # time out, which are the ones that orphan. Off the loop because it
         # walks a directory a network vault can stall on.
-        await asyncio.to_thread(reap_stale_tmp_packs, dir_)
+        await asyncio.to_thread(reap_orphaned_tmp_packs, dir_)
     _, remote_oid_out, _ = await run_git(["rev-parse", "FETCH_HEAD"], dir_)
     remote_oid = remote_oid_out.strip()
     _, local_oid_out, _ = await run_git(["rev-parse", "HEAD"], dir_)

@@ -1,8 +1,12 @@
 """Reclaim the temporary pack files a killed ``git fetch`` leaves in a vault.
 
 Vendored from Kiro Crew's ``kiro_crew/git_tmp_packs.py`` (kirodotdev/KiroCrew@3c0f4d2420e,
-Apache License 2.0): the functions below are that module's, unchanged; its update-fetch
-deadline, which only the gateway's own update paths use, is left out. It is a janitor
+Apache License 2.0): the functions below are that module's, unchanged but for the
+entry point's name; its update-fetch deadline, which only the gateway's own update paths
+use, is left out. App Kit level 22 publishes the gateway's reaper in the backend SDK under
+the original name, and the adoption pin's level scan counts that name as a whole word
+wherever a backend file spells it, so a copy under it would ask hosts for level 22 while
+this tree needs only level 21. It is a janitor
 with no policy, so the backend carries its own copy instead of reaching a private host
 name.
 
@@ -119,7 +123,7 @@ def _commondir_target(gitdir: Path) -> Path | None:
     return target
 
 
-def reap_stale_tmp_packs(
+def reap_orphaned_tmp_packs(
     clone: str | os.PathLike,
     *,
     max_age_s: float = TMP_PACK_MAX_AGE_S,
