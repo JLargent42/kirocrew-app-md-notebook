@@ -84,11 +84,11 @@ async def test_unsigned_request_is_rejected(fixtures, monkeypatch) -> None:
     server_mod, _remote, _seed = fixtures
     audited: list[dict] = []
 
-    class _SelSpy:
-        def log_api_access(self, **kw) -> None:
-            audited.append(kw)
+    class _AuditSpy:
+        def record(self, operation, outcome, *, resources="", error="") -> None:
+            audited.append({"operation": operation, "outcome": outcome, "resources": resources})
 
-    monkeypatch.setattr(server_mod, "sel", lambda: _SelSpy())
+    monkeypatch.setattr(server_mod, "audit_log", lambda *a, **k: _AuditSpy())
     app = server_mod.create_app()
     async with TestClient(TestServer(app)) as raw:
         resp = await raw.get("/api/vaults")
@@ -858,7 +858,7 @@ async def test_attach_refuses_a_sensitive_path(fixtures, monkeypatch) -> None:
     without passing through the per-file sensitive-path gate."""
     server_mod, _remote, seed = fixtures
     async with signed_client(server_mod) as client:
-        monkeypatch.setattr(server_mod.hooks, "is_sensitive_path", lambda p: True)
+        monkeypatch.setattr(server_mod, "is_sensitive_path", lambda p: True)
         status, body = await client.post("/api/vaults/attach", {"path": str(seed)})
         assert status == 403, body
         assert body["code"] == "sensitive_path"
@@ -872,20 +872,20 @@ async def test_attach_refuses_a_folder_containing_a_sensitive_path(fixtures, mon
     wholesale, so the reverse-direction gate must also block the attach."""
     server_mod, _remote, seed = fixtures
     async with signed_client(server_mod) as client:
-        monkeypatch.setattr(server_mod.security, "path_contains_sensitive", lambda p: True)
+        monkeypatch.setattr(server_mod, "contains_sensitive_path", lambda p: True)
         status, body = await client.post("/api/vaults/attach", {"path": str(seed)})
         assert status == 403, body
         assert body["code"] == "sensitive_path"
         assert "contains" in body["error"]
 
 
-def test_path_contains_sensitive_flags_ancestors_of_credentials(
+def test_contains_sensitive_path_flags_ancestors_of_credentials(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The reverse-direction gate flags the home directory (it contains
     ``~/.ssh``) and any ancestor of a protected location — WITHOUT needing the
     credential paths to exist on disk, and without walking the tree."""
-    from kiro_crew import security
+    from backend import server as server_mod
 
     home = tmp_path / "home"
     home.mkdir()
@@ -894,19 +894,19 @@ def test_path_contains_sensitive_flags_ancestors_of_credentials(
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("KIROCREW_HOME", raising=False)
     # The home dir itself: not sensitive, but it CONTAINS ~/.ssh et al.
-    assert security.is_sensitive_path(str(home)) is False
-    assert security.path_contains_sensitive(str(home)) is True
+    assert server_mod.is_sensitive_path(str(home)) is False
+    assert server_mod.contains_sensitive_path(str(home)) is True
     # Any ancestor of home is transitively an ancestor of ~/.ssh.
-    assert security.path_contains_sensitive(str(tmp_path)) is True
+    assert server_mod.contains_sensitive_path(str(tmp_path)) is True
     # A sibling tree containing no protected location stays attachable.
     benign = tmp_path / "elsewhere" / "notes"
     benign.mkdir(parents=True)
-    assert security.path_contains_sensitive(str(benign)) is False
+    assert server_mod.contains_sensitive_path(str(benign)) is False
     # A custom KIROCREW_HOME re-anchors the crew secret leaves — a folder
     # containing THAT must be refused as well (the Notes PAT lives there).
     crew = tmp_path / "elsewhere" / "notes" / "crew"
     monkeypatch.setenv("KIROCREW_HOME", str(crew))
-    assert security.path_contains_sensitive(str(benign)) is True
+    assert server_mod.contains_sensitive_path(str(benign)) is True
 
 
 @pytest.mark.asyncio

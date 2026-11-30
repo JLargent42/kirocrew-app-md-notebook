@@ -474,16 +474,16 @@ async def test_index_skips_files_the_sensitive_path_gate_rejects(
         root = Path(vault["localPath"])
         (root / secret_rel).write_text("borrowed-credential-body", "utf-8")
 
-        real_gate = server_mod.hooks.safe_read_file_bytes
+        real_gate = server_mod.read_bytes_nofollow
 
-        def gated(raw: str) -> Optional[bytes]:
+        def gated(raw: str, **kwargs: Any) -> Optional[bytes]:
             # Stand in for the gate's verdict without creating a real symlink to a
             # sensitive location on the machine running the tests.
             if raw.endswith(secret_rel):
                 return None
-            return real_gate(raw)
+            return real_gate(raw, **kwargs)
 
-        monkeypatch.setattr(server_mod.hooks, "safe_read_file_bytes", gated)
+        monkeypatch.setattr(server_mod, "read_bytes_nofollow", gated)
 
         status, body = await client.get(
             f"/api/search?q=borrowed-credential-body&vault={vault['id']}"
@@ -549,8 +549,9 @@ def test_notebook_pat_is_behind_the_sensitive_path_floor() -> None:
     file tools must not be able to read it through the shared gate. The app's own
     backend opens it directly and is unaffected.
     """
-    from kiro_crew.security import is_sensitive_path
+    from backend._host import sdk
 
+    is_sensitive_path = sdk.is_sensitive_path
     assert is_sensitive_path("~/.kiro/crew/workspace/md-notebook/pat") is True
     # config_dir() can resolve to the legacy `.kirocrew` data-home on a migration
     # fallback, and HOME follows it — the token must be protected there too.
@@ -743,8 +744,8 @@ async def test_run_git_surrogateescape_round_trips_a_non_utf8_path(tmp_path) -> 
     path byte that is not valid UTF-8 must survive as a PEP 383 surrogate the
     `os` layer restores byte-exactly, or the empty-scope classifier's lstat
     inspects a U+FFFD path that names nothing and an EXISTING
-    `config.worktree` reads as the empty scope (see
-    kiro_crew.git_worktree_scope)."""
+    `config.worktree` reads as the empty scope (the backend SDK's
+    worktree_probe_failure_is_empty_scope)."""
     repo = tmp_path / os.fsdecode(b"v-\xff")
     repo.mkdir()
     _git("init", "-q", "--template=", ".", cwd=repo)

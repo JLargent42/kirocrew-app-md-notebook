@@ -12,6 +12,12 @@
 * ``_floor_monkeypatch`` is the floor's own ``MonkeyPatch``, as in Kiro Crew's
   suite: a test that calls ``monkeypatch.undo()`` must not put the real paths
   back for the rest of the test.
+* Every test runs as the backend the gateway spawns: ``KIROCREW_APP_NAME`` is
+  ``md-notebook``, the name the backend SDK's audit writer attributes rows to.
+* On a host with no sandbox backend (the Linux CI runners), the gateway's
+  chokepoint is told the operator permits an unconfined spawn, so git runs
+  there as it does on Windows: unconfined, scrubbed and audited. Where a
+  backend exists (macOS) the setting is inert and git runs sandboxed.
 """
 
 from __future__ import annotations
@@ -105,5 +111,20 @@ def _isolated_home(tmp_path: Path, _floor_monkeypatch: pytest.MonkeyPatch) -> Pa
     home = tmp_path / "kirocrew-home"
     _floor_monkeypatch.setenv("KIROCREW_HOME", str(home))
     _floor_monkeypatch.setenv("KIROCREW_WORKSPACE", str(tmp_path / "kirocrew-workspace"))
+    _floor_monkeypatch.setenv("KIROCREW_APP_NAME", "md-notebook")
     _floor_monkeypatch.delenv("MD_NOTEBOOK_HOME", raising=False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def _unconfined_spawn_without_a_backend(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
+    """Permit the sandbox chokepoint's unconfined spawn where the host has no backend.
+
+    ``agent.sandbox_allow_unsandboxed_exec``, read through the seam Kiro Crew's own
+    suite pins it with. It only decides what happens when no sandbox backend exists,
+    which is the Linux CI runners' case; Windows permits it by default, and on a host
+    with a backend the wrap applies whatever it says.
+    """
+    from kiro_crew import sandbox
+
+    _floor_monkeypatch.setattr(sandbox, "_allow_unsandboxed_exec", lambda: True)

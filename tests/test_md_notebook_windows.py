@@ -21,8 +21,10 @@ from unittest.mock import patch
 
 import pytest
 
-from kiro_crew import platform_compat
+from md_notebook_helpers import set_windows
+
 from backend import git_ops
+from backend._host import sdk
 
 APP_DIR = Path(__file__).resolve().parent.parent
 
@@ -87,7 +89,7 @@ def test_windows_gh_candidates_cover_the_64_bit_root_under_a_32_bit_host(server,
 def test_find_gh_resolves_the_windows_install_root(server, monkeypatch, tmp_path):
     """Before this, ``gh auth login`` on Windows produced no token and no reason."""
     monkeypatch.delenv("MD_NOTEBOOK_GH_BIN", raising=False)
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     gh = tmp_path / "pf" / "GitHub CLI" / "gh.exe"
     gh.parent.mkdir(parents=True)
     gh.write_text("", encoding="utf-8")
@@ -103,7 +105,7 @@ def test_find_gh_still_fails_closed_on_windows_with_nothing_installed(
 ):
     """No trusted gh means no gh-derived token — never a PATH fallback."""
     monkeypatch.delenv("MD_NOTEBOOK_GH_BIN", raising=False)
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "absent"))
     monkeypatch.delenv("ProgramW6432", raising=False)
     monkeypatch.delenv("LOCALAPPDATA", raising=False)
@@ -114,7 +116,7 @@ def test_gh_override_still_wins_on_windows(server, monkeypatch, tmp_path):
     override = tmp_path / "gh.exe"
     override.write_text("", encoding="utf-8")
     override.chmod(0o755)
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     monkeypatch.setenv("MD_NOTEBOOK_GH_BIN", str(override))
     assert server._find_gh() == str(override)
 
@@ -157,7 +159,7 @@ def test_move_destination_refuses_a_name_windows_cannot_hold(server, rel):
 @pytest.mark.parametrize("rel", UNPORTABLE)
 def test_every_path_is_refused_when_running_on_windows(server, rel, monkeypatch):
     """On Windows the name is not merely unwise, so read and save refuse it too."""
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     with pytest.raises(server.ApiError) as excinfo:
         server.require_note_path(rel)
     assert excinfo.value.code == "path_not_a_note"
@@ -171,7 +173,7 @@ def test_an_existing_odd_name_stays_readable_off_windows(server, rel, monkeypatc
     unopenable and un-renameable — the app would hide the problem instead of
     letting the user fix it, and `to` is already gated.
     """
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     assert server.require_note_path(rel) == rel
     assert server.require_note_path(rel, "from") == rel
 
@@ -200,7 +202,7 @@ def test_new_note_folder_is_gated_on_every_platform(server, folder, monkeypatch)
     dot-terminated name makes every Windows clone of the git-synced vault fail
     to check out (core.protectNTFS) — same rationale as the note-path gate.
     """
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     with pytest.raises(server.ApiError) as excinfo:
         server.require_folder_path(folder, for_new=True)
     assert excinfo.value.status == 400
@@ -209,19 +211,19 @@ def test_new_note_folder_is_gated_on_every_platform(server, folder, monkeypatch)
 
 def test_existing_folder_stays_resolvable_off_windows(server, monkeypatch):
     """Read-side behaviour is unchanged: not a new name, representable here."""
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     assert server.require_folder_path("CON") == "CON"
 
 
 @pytest.mark.parametrize("folder", ["conference", "Ünïcode"])
 def test_ordinary_folder_names_pass_the_new_gate(server, folder, monkeypatch):
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     assert server.require_folder_path(folder, for_new=True) == folder
 
 
 @pytest.mark.parametrize("folder", ["good/CON", "a<b/good"])
 def test_nested_folder_with_one_bad_component_is_refused(server, folder, monkeypatch):
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     with pytest.raises(server.ApiError) as excinfo:
         server.require_folder_path(folder, for_new=True)
     assert excinfo.value.code == "path_not_a_note"
@@ -265,10 +267,10 @@ async def test_note_new_refuses_an_unportable_folder(server, monkeypatch, tmp_pa
 def test_folder_gate_still_covers_the_windows_arm(server, monkeypatch):
     """On Windows every folder name is gated even without ``for_new``.
 
-    Pins the ``or platform_compat.IS_WINDOWS`` arm so a later edit narrowing
+    Pins the ``or sdk.IS_WINDOWS`` arm so a later edit narrowing
     the condition to ``if for_new:`` cannot drop it silently.
     """
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     with pytest.raises(server.ApiError) as excinfo:
         server.require_folder_path("CON")
     assert excinfo.value.code == "path_not_a_note"
@@ -277,7 +279,7 @@ def test_folder_gate_still_covers_the_windows_arm(server, monkeypatch):
 @pytest.mark.parametrize("rel", ["CON/x.md", "ok./x.md", "a<b.md", "NUL.md"])
 def test_save_refuses_creating_unportable_components(server, monkeypatch, tmp_path, rel):
     """Missing POSIX components are rejected even on a Windows host."""
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     first = tmp_path / rel.split("/", 1)[0]
     real_exists = Path.exists
 
@@ -304,7 +306,7 @@ def test_save_keeps_the_rename_escape_hatch(server, monkeypatch, tmp_path, model
     else:
         odd.write_text("old", encoding="utf-8")
         assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == {"NUL.md": b"old"}
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     server._reject_unportable_new_components(tmp_path, "NUL.md")  # no raise
     (tmp_path / "sub").mkdir()
     server._reject_unportable_new_components(tmp_path, "sub/new.md")  # no raise
@@ -351,7 +353,7 @@ async def test_note_save_refuses_an_unportable_new_path(server, monkeypatch, tmp
 
 def test_folder_path_keeps_refusing_a_dotted_component(server, monkeypatch):
     """The pre-existing `.git` guard must survive the new check."""
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     with pytest.raises(server.ApiError):
         server.require_folder_path(".git")
 
@@ -383,8 +385,9 @@ def test_git_bin_failure_tells_a_windows_user_what_to_install(monkeypatch):
     it has to name the thing to install and the escape hatch, not just fail."""
     monkeypatch.delenv("MD_NOTEBOOK_GIT_BIN", raising=False)
     monkeypatch.setattr(git_ops, "_git_bin_memo", None)
+    monkeypatch.setattr(git_ops, "trusted_git_bin", lambda: None)
     monkeypatch.setattr(git_ops, "_GIT_BIN_DIRS", ())
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     with pytest.raises(git_ops.GitError) as excinfo:
         git_ops._git_bin()
     message = str(excinfo.value)
@@ -396,8 +399,9 @@ def test_git_bin_failure_tells_a_windows_user_what_to_install(monkeypatch):
 def test_git_bin_failure_keeps_its_original_wording_off_windows(monkeypatch):
     monkeypatch.delenv("MD_NOTEBOOK_GIT_BIN", raising=False)
     monkeypatch.setattr(git_ops, "_git_bin_memo", None)
+    monkeypatch.setattr(git_ops, "trusted_git_bin", lambda: None)
     monkeypatch.setattr(git_ops, "_GIT_BIN_DIRS", ())
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     with pytest.raises(git_ops.GitError) as excinfo:
         git_ops._git_bin()
     message = str(excinfo.value)
@@ -405,14 +409,25 @@ def test_git_bin_failure_keeps_its_original_wording_off_windows(monkeypatch):
     assert "Git for Windows" not in message
 
 
+def test_the_gateways_own_git_lookup_answers_first(monkeypatch, tmp_path):
+    """The backend SDK's ``trusted_git_bin`` is asked before this app's fixed list."""
+    gateway_git = tmp_path / ("git.exe" if os.name == "nt" else "git")
+    gateway_git.write_bytes(b"")
+    monkeypatch.delenv("MD_NOTEBOOK_GIT_BIN", raising=False)
+    monkeypatch.setattr(git_ops, "_git_bin_memo", None)
+    monkeypatch.setattr(git_ops, "trusted_git_bin", lambda: str(gateway_git))
+    monkeypatch.setattr(git_ops, "_GIT_BIN_DIRS", ())
+    assert git_ops._git_bin() == str(gateway_git)
+
+
 def test_windows_git_lookup_skips_the_drive_less_posix_dirs(monkeypatch):
     """Windows resolves ``/usr/bin`` against the current drive, so a planted
     ``C:\\usr\\bin\\git.exe`` would win over Git for Windows."""
     windows_dir = r"C:\Program Files\Git\cmd"
     monkeypatch.setattr(git_ops, "_GIT_BIN_DIRS", ("/usr/bin", "/bin", windows_dir))
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", True)
+    set_windows(monkeypatch, True)
     assert git_ops._trusted_git_bin_dirs() == (windows_dir,)
-    monkeypatch.setattr(platform_compat, "IS_WINDOWS", False)
+    set_windows(monkeypatch, False)
     assert git_ops._trusted_git_bin_dirs() == ("/usr/bin", "/bin", windows_dir)
 
 
@@ -420,7 +435,7 @@ def test_windows_gets_a_doubled_default_git_timeout():
     """Six to ten git invocations per sync, each dearer on Windows (process
     creation plus Defender scanning the object store), made 30s a spurious
     timeout on a large vault where nothing was actually wrong."""
-    expected = 60 if platform_compat.IS_WINDOWS else 30
+    expected = 60 if sdk.IS_WINDOWS else 30
     assert git_ops._DEFAULT_GIT_TIMEOUT_SEC == expected
 
 

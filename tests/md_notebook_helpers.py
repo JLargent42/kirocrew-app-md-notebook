@@ -27,10 +27,24 @@ from aiohttp.test_utils import TestClient, TestServer
 from git_maintenance_helpers import GIT_MAINTENANCE_OFF_CONFIG
 
 from kiro_crew import platform_compat
-from kiro_crew.loop_lock import LoopBoundLock
 from kiro_crew.testing.wait import async_wait_until
 
+from backend._host import sdk
+from backend._loop_lock import LoopBoundLock
+
 SECRET = "test-proxy-secret"
+
+
+def set_windows(monkeypatch: pytest.MonkeyPatch, value: bool) -> None:
+    """Make the backend, and the gateway code it calls, read *value* as "this is Windows".
+
+    The backend reads the platform from the backend SDK (``sdk.IS_WINDOWS``); the SDK's
+    helpers it calls (the replace retry, the link check) read the gateway's own
+    ``platform_compat.IS_WINDOWS``. Both are set, so a simulated Windows host is one
+    host for the whole call, as the built-in's suite had it.
+    """
+    monkeypatch.setattr(sdk, "IS_WINDOWS", value)
+    monkeypatch.setattr(platform_compat, "IS_WINDOWS", value)
 
 
 """Env that makes a git call hermetic regardless of fixture scope.
@@ -179,9 +193,9 @@ def _fresh_backend_state(server_mod, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server_mod, "_vaults_lock", LoopBoundLock())
     monkeypatch.setattr(server_mod, "_settings_lock", LoopBoundLock())
     monkeypatch.setattr(server_mod, "_gh_cache", {"value": None, "at": 0.0})
-    # server binds restrict_to_owner by value; follow the floor's live binding (Windows
-    # stubs it on platform_compat) for this test only.
-    monkeypatch.setattr(server_mod, "restrict_to_owner", platform_compat.restrict_to_owner)
+    # server binds restrict_to_owner by value; hand each test the backend SDK's own, so a
+    # stub one test leaves on it cannot reach the next.
+    monkeypatch.setattr(server_mod, "restrict_to_owner", sdk.restrict_to_owner)
 
 
 @pytest.fixture(name="fixtures")

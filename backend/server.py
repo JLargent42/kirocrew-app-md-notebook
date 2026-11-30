@@ -50,7 +50,8 @@ if __name__ == "__main__" and _host.missing():
 
 from aiohttp import web  # noqa: E402
 
-from backend._host import _facade_mirror, hooks, platform_compat, security  # noqa: E402
+from backend import _facade_mirror  # noqa: E402
+from backend._host import sdk  # noqa: E402
 from backend import git_ops  # noqa: E402
 from backend import notes as notes_mod  # noqa: E402
 from backend.server_host import (  # noqa: E402
@@ -114,15 +115,13 @@ from backend.server_store import (  # noqa: E402
     synced_cleanly,
     write_vaults,
 )
-from backend._host import atomic_write as _atomic_write  # noqa: E402
-from backend._host import loop_lock as _loop_lock  # noqa: E402
-from backend._host import sel_module as _sel_module  # noqa: E402
+from backend._loop_lock import LoopBoundLock  # noqa: E402
+from backend.server_http import audit_log  # noqa: E402
 
-rename_with_retry = _atomic_write.rename_with_retry
-replace_with_retry = _atomic_write.replace_with_retry
-LoopBoundLock = _loop_lock.LoopBoundLock
-
-sel = _sel_module.sel
+rename_with_retry = sdk.rename_with_retry
+replace_with_retry = sdk.replace_with_retry
+is_sensitive_path = sdk.is_sensitive_path
+contains_sensitive_path = sdk.contains_sensitive_path
 
 PORT = int(os.environ.get("PORT", 9137))
 
@@ -624,7 +623,7 @@ async def api_vault_clone(request: web.Request) -> web.Response:
     try:
         await vault_path(vault)
     except ApiError:
-        await asyncio.to_thread(platform_compat.rmtree_force, str(clone_dir))
+        await asyncio.to_thread(sdk.rmtree_force, str(clone_dir))
         raise
     # The clone succeeded with this token — now it is safe to persist it.
     if submitted_pat:
@@ -658,7 +657,7 @@ async def api_vault_attach(request: web.Request) -> web.Response:
     # to attach a folder that resolves into a protected location (~/.ssh,
     # ~/.aws, the crew data home, ...) — otherwise a checkout planted under a
     # credential store could be committed and pushed.
-    if await asyncio.to_thread(hooks.is_sensitive_path, dir_):
+    if await asyncio.to_thread(is_sensitive_path, dir_):
         raise ApiError("that folder is a protected location", 403, code="sensitive_path")
     # ...and the REVERSE direction: a folder that CONTAINS a protected location
     # must be refused too. Attaching the home directory (or any ancestor of
@@ -666,7 +665,7 @@ async def api_vault_attach(request: web.Request) -> web.Response:
     # not itself sensitive — yet `git add -A` from that root would stage and
     # push the credential stores wholesale. List-based prefix check, no
     # filesystem walk, so attaching a huge tree stays cheap.
-    if await asyncio.to_thread(security.path_contains_sensitive, dir_):
+    if await asyncio.to_thread(contains_sensitive_path, dir_):
         raise ApiError("that folder contains a protected location", 403, code="sensitive_path")
     async with _vaults_lock:
         vaults = await read_vaults()
@@ -687,7 +686,7 @@ async def api_vault_attach(request: web.Request) -> web.Response:
         # The scoped content root (with a subfolder) is what `add -A` stages, so
         # it must also clear the sensitive-path floor.
         croot = await asyncio.to_thread(lambda: str(content_root(vault).resolve()))
-        if await asyncio.to_thread(hooks.is_sensitive_path, croot):
+        if await asyncio.to_thread(is_sensitive_path, croot):
             raise ApiError("that folder is a protected location", 403, code="sensitive_path")
         vaults.append(
             {**vault, "knowledge": bool(body.get("knowledge")), "knowledgeSourceId": None}
@@ -737,6 +736,26 @@ async def api_vault_knowledge(request: web.Request) -> web.Response:
         )
         await write_vaults(vaults)
     return web.json_response({"vault": target})
+
+
+def _audit_auto_sync(outcome: str, resources: str, *, critical: bool = False) -> None:
+    """One ``md-notebook.settings.autoSync`` row in the security event log. Blocking.
+
+    Written through the backend SDK's audit writer as the app the gateway named, so
+    the row reads ``app:md-notebook``. ``critical`` is the fail-closed form
+    (``record_or_raise``): the write's own error propagates, so enabling the
+    unattended ``git push`` is refused rather than authorized without a record. A
+    disable has already applied when it is recorded, so its row is best effort.
+    """
+    if critical:
+        audit_log().record_or_raise("settings.autoSync", outcome, resources=resources)
+        return
+    try:
+        writer = audit_log()
+    except Exception:  # noqa: BLE001 - the switch stays off whether or not it is logged
+        logger.warning("md-notebook: could not audit the auto-sync switch", exc_info=True)
+        return
+    writer.record("settings.autoSync", outcome, resources=resources)
 
 
 async def api_settings_get(request: web.Request) -> web.Response:
@@ -804,13 +823,9 @@ async def api_settings_put(request: web.Request) -> web.Response:
         # record. Run the SEL write in a thread — it flushes synchronously to disk,
         # which must not block the event loop.
         if auto_sync is True and prev_auto_sync is False:
+            mins = auto_sync_mins if auto_sync_mins is not None else settings["autoSyncMins"]
             await asyncio.to_thread(
-                sel().log_api_access,
-                caller="md-notebook",
-                operation="md_notebook.settings.autoSync",
-                outcome="enabled",
-                resources=f"autoSyncMins={auto_sync_mins if auto_sync_mins is not None else settings['autoSyncMins']}",
-                critical=True,
+                _audit_auto_sync, "enabled", f"autoSyncMins={mins}", critical=True
             )
         if auto_sync is not None:
             settings["autoSync"] = auto_sync
@@ -819,11 +834,7 @@ async def api_settings_put(request: web.Request) -> web.Response:
         await asyncio.to_thread(_write_settings_sync, settings)
         if auto_sync is False and prev_auto_sync is True:
             await asyncio.to_thread(
-                sel().log_api_access,
-                caller="md-notebook",
-                operation="md_notebook.settings.autoSync",
-                outcome="disabled",
-                resources=f"autoSyncMins={settings['autoSyncMins']}",
+                _audit_auto_sync, "disabled", f"autoSyncMins={settings['autoSyncMins']}"
             )
     return web.json_response({"settings": settings})
 
@@ -1088,7 +1099,7 @@ async def api_note_save(request: web.Request) -> web.Response:
     abs_path = await vault_mutation_path(vault, rel)
     # islink OR (Windows) junction — a junction is a directory reparse point that
     # islink() misses, so check both to keep the guard from being POSIX-only.
-    if await asyncio.to_thread(platform_compat.is_link_or_junction, abs_path):
+    if await asyncio.to_thread(sdk.is_link_or_junction, abs_path):
         raise ApiError("cannot save through a symlink", 400, code="note_is_symlink")
     # The folder components the save creates through are walked inside
     # `_save_note_contents`, in the thread that does each create: a linked one
@@ -1556,7 +1567,7 @@ def main() -> int:
 # This module is the facade of the Notes backend, and every name is reached through it as
 # ``server.<name>``: the gateway runs it, ``syncer`` and the tests import it. A read is served
 # by the owner that binds the name, and a write -- ``monkeypatch.setattr``, ``mock.patch`` --
-# reaches every owner holding it (:mod:`kiro_crew._facade_mirror`). Owners never import this
+# reaches every owner holding it (:mod:`backend._facade_mirror`). Owners never import this
 # module. The per-process state stays here -- the save, vault-write, vaults and settings
 # locks, the note caches and change watches, the self-write marks and the gh token memo --
 # with every function that reaches it, every route and the app wiring. New work goes to the
@@ -1593,6 +1604,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     )
     from backend.server_http import (  # noqa: F401
         _HTTP_ERRORS,
+        WITHHELD_ERROR,
         _error_code,
         _error_status,
         _safe_error,
@@ -1623,6 +1635,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         APP_NAME,
         DEFAULT_AUTO_SYNC_MINS,
         _crew_data_home,
+        crew_home,
         _default_home,
         _default_settings,
         _pat_file,

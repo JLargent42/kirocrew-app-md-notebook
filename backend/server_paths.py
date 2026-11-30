@@ -21,13 +21,14 @@ import os
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn, Optional
 
-from backend._host import hooks, platform_compat
+from backend._host import sdk
 from backend import git_ops
 from backend.server_http import ApiError
 from backend.server_store import logger
-from backend._host import constants as _constants
 
-WINDOWS_DEVICE_STEMS = _constants.WINDOWS_DEVICE_STEMS
+WINDOWS_DEVICE_STEMS = sdk.WINDOWS_DEVICE_STEMS
+read_bytes_nofollow = sdk.read_bytes_nofollow
+FileTooLargeError = sdk.FileTooLargeError
 
 # Save-guard tolerance in milliseconds: filesystems round mtimes differently.
 MTIME_TOLERANCE_MS = 1
@@ -178,7 +179,7 @@ def require_note_path(rel: Any, field: str = "path", *, for_new: bool = False) -
             400,
             code="path_not_a_note",
         )
-    if for_new or platform_compat.IS_WINDOWS:
+    if for_new or sdk.IS_WINDOWS:
         for part in parts:
             _reject_unportable_component(part, field)
     if not parts[-1].lower().endswith(".md"):
@@ -209,7 +210,7 @@ def require_folder_path(folder: Any, *, for_new: bool = False) -> Optional[str]:
             400,
             code="path_not_a_note",
         )
-    if for_new or platform_compat.IS_WINDOWS:
+    if for_new or sdk.IS_WINDOWS:
         # With ``for_new`` the folder IS about to be created, so the
         # portability rule applies on every platform; without it the folder is
         # merely resolved, and the check still stops a note being written into
@@ -248,7 +249,7 @@ def reject_linked_trash(trash_dir: Path) -> None:
     so a ``git merge`` cannot install the link between the check and the write —
     the same shape as ``reject_linked_folder_component`` for the other writers.
     """
-    if platform_compat.is_link_or_junction(trash_dir):
+    if sdk.is_link_or_junction(trash_dir):
         raise ApiError(
             f"this vault's {git_ops.TRASH_DIR} is a symlink — refusing to use it, "
             "because a trashed note would be written somewhere the app does not "
@@ -318,7 +319,7 @@ def linked_folder_component(vault: dict[str, Any], folder: str) -> bool:
     for raw in (vault.get("subfolder") or "", folder or ""):
         for part in PurePosixPath(raw.replace("\\", "/")).parts:
             current = current / part
-            if platform_compat.is_link_or_junction(current):
+            if sdk.is_link_or_junction(current):
                 return True
     return False
 
@@ -593,9 +594,10 @@ async def read_note_text(path: Path) -> Optional[str]:
     EVERY read of vault content goes through ``_read_note_text_sync``.
     `safe_join` proves a path stays inside the vault, but a vault is any folder
     the user attaches and a `.md` entry inside it can be a symlink to a private
-    key, so containment is not enough on its own. `safe_read_file_bytes`
-    canonicalizes via realpath, refuses a sensitive resolved target and opens
-    with O_NOFOLLOW.
+    key, so containment is not enough on its own. The backend SDK's
+    `read_bytes_nofollow` canonicalizes via realpath, refuses a sensitive
+    resolved target, opens without following a final link and refuses a
+    hardlinked or non-regular file.
 
     Centralized deliberately: applied per call site instead, every new read path
     is a fresh hole.
@@ -623,10 +625,18 @@ def note_content_hash(data: bytes) -> str:
 
 
 def _read_note_bytes_sync(path: Path) -> Optional[bytes]:
-    """Raw note bytes through the sensitive-path gate, or None when refused."""
+    """Raw note bytes through the gateway's no-follow read gate, or None when refused.
+
+    The backend SDK's ``read_bytes_nofollow``: it refuses a sensitive path, opens
+    without following a link at the final component, and checks the opened
+    descriptor, so the inode that is validated is the inode that is read. It also
+    refuses a hardlinked or non-regular file, which a note never is in a working
+    tree: a hardlinked ``.md`` is the shape that would read another file's bytes
+    under the note's name.
+    """
     try:
-        return hooks.safe_read_file_bytes(str(path))
-    except (OSError, hooks.FileTooLargeError):
+        return read_bytes_nofollow(str(path))
+    except (OSError, FileTooLargeError):
         return None
 
 
@@ -847,7 +857,7 @@ async def _publish_note_once(abs_path: Path, tmp: Path, attempt: int) -> bool:
         await asyncio.to_thread(_publish_staged_sync, tmp, abs_path)
         return True
     except PermissionError:
-        if not platform_compat.IS_WINDOWS:
+        if not sdk.IS_WINDOWS:
             raise
         if attempt == _SAVE_MAX_ATTEMPTS - 1:
             raise

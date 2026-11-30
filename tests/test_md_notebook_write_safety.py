@@ -22,10 +22,17 @@ from typing import Any, AsyncIterator, Optional
 import pytest
 from md_notebook_helpers import _seed_template  # noqa: F401 - fixture
 from md_notebook_helpers import fixtures_fixture  # noqa: F401 - fixture
-from md_notebook_helpers import _BARRIER_LOST_RUN_SEC, _clone, _git, _wait_for, signed_client
+from md_notebook_helpers import (
+    _BARRIER_LOST_RUN_SEC,
+    _clone,
+    _git,
+    _wait_for,
+    set_windows,
+    signed_client,
+)
 
 from backend import git_ops
-from kiro_crew.loop_lock import LoopBoundLock
+from backend._loop_lock import LoopBoundLock
 from kiro_crew.testing.wait import await_until, until_parked
 
 
@@ -266,7 +273,7 @@ async def test_duplicate_source_link_swap_under_the_vault_lock(
                 yield
 
         hidden_reads = []
-        real_read = _mod.hooks.safe_read_file_bytes
+        real_read = _mod.read_bytes_nofollow
 
         def observing_read(path, *args, **kwargs):
             if Path(path).resolve() == hidden.resolve():
@@ -274,7 +281,7 @@ async def test_duplicate_source_link_swap_under_the_vault_lock(
             return real_read(path, *args, **kwargs)
 
         monkeypatch.setattr(_mod, "vault_write_lock", observed_lock)
-        monkeypatch.setattr(_mod.hooks, "safe_read_file_bytes", observing_read)
+        monkeypatch.setattr(_mod, "read_bytes_nofollow", observing_read)
         writing = None
         try:
             async with lock:
@@ -485,7 +492,7 @@ async def test_a_contended_rename_does_not_lose_the_save(fixtures) -> None:
         with pytest.MonkeyPatch.context() as mp:
             # The retry is Windows-only and backs off; select that branch on every
             # platform and zero the wait so it costs no wall clock.
-            mp.setattr(_mod.platform_compat, "IS_WINDOWS", True)
+            set_windows(mp, True)
             mp.setattr(_mod, "_SAVE_BACKOFF_SECONDS", 0.0)
             mp.setattr(_mod.os, "replace", contended_once)
             status, body = await client.put(
@@ -542,7 +549,7 @@ async def test_a_contended_save_leaves_no_temp_behind(fixtures) -> None:
             return real_unlink(path, *args, **kwargs)
 
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(_mod.platform_compat, "IS_WINDOWS", True)
+            set_windows(mp, True)
             mp.setattr(_mod, "_SAVE_BACKOFF_SECONDS", 0.0)
             mp.setattr(_mod.os, "replace", contended_once)
             mp.setattr(_mod.os, "unlink", unlink_refused)
@@ -638,7 +645,7 @@ async def test_a_sync_during_the_retry_window_never_commits_the_staged_temp(
                 return getattr(real_asyncio, name)
 
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(_mod.platform_compat, "IS_WINDOWS", True)
+            set_windows(mp, True)
             mp.setattr(_mod.os, "replace", contended_once)
             mp.setattr(_mod, "asyncio", _GatedAsyncio())
 
@@ -790,8 +797,18 @@ async def test_a_sync_while_the_temp_is_still_staging_never_commits_it(
                 if not release_stage.wait(timeout=120):
                     raise AssertionError("test never released the staging worker")
 
+        async def no_hooks(cwd: str, **kwargs: Any) -> list[str]:
+            return []
+
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(_mod, "_stage_note_text_sync", parked_stage)
+            # This test proves lock ordering between staging, Sync and publish,
+            # not hook handling. The hook listing starts sandboxed git processes
+            # before every git call, dozens for one Sync, which the lost-run
+            # ceiling below would otherwise time. `run_git` carrying the disable
+            # flags and failing closed on a listing error are covered in
+            # test_md_notebook_git_ops.py, and the listing itself in Kiro Crew.
+            mp.setattr(git_ops, "git_hook_disable_args_async", no_hooks)
             save = real_asyncio.create_task(
                 client.put(
                     "/api/note",
@@ -924,7 +941,7 @@ async def test_an_external_edit_during_the_retry_window_still_wins(fixtures) -> 
             # retries inside the rename it still runs, and fails because the
             # external edit was published over -- not because a constant was
             # missing from the module.
-            mp.setattr(_mod.platform_compat, "IS_WINDOWS", True)
+            set_windows(mp, True)
             mp.setattr(aw.platform_compat, "IS_WINDOWS", True)
             mp.setattr(_mod, "_SAVE_BACKOFF_SECONDS", 0.0, raising=False)
             mp.setattr(aw, "_REPLACE_BACKOFF_SECONDS", 0.0, raising=False)
@@ -1020,7 +1037,7 @@ async def test_a_retrying_save_without_basemtime_cannot_overwrite_a_later_one(
                 return getattr(real_asyncio, name)
 
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(_mod.platform_compat, "IS_WINDOWS", True)
+            set_windows(mp, True)
             mp.setattr(_mod.os, "replace", one_contention)
             mp.setattr(_mod, "asyncio", _GatedAsyncio())
 
@@ -1355,7 +1372,7 @@ async def test_a_tokenless_retry_refuses_to_overwrite_an_external_edit(
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(os, "replace", contended_once)
-        mp.setattr(_mod.platform_compat, "IS_WINDOWS", True)
+        set_windows(mp, True)
         # flake-ok: pre-existing patch of the stdlib asyncio.sleep the server reads, undone when this MonkeyPatch.context exits; moved verbatim; tracked for a de-flake pass
         mp.setattr(_mod.asyncio, "sleep", external_write_during_backoff)
 

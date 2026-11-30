@@ -16,16 +16,22 @@ from typing import Any, Callable
 
 from aiohttp import web
 
-from backend._host import security
+from backend._host import sdk
 from backend import git_ops
-from backend.server_store import APP_NAME, logger, read_vaults
+from backend.server_store import logger, read_vaults
 from backend._host import proxy_auth as _proxy_auth
-from backend._host import sel_module as _sel_module
 
 raw_request_target = _proxy_auth.raw_request_target
 verify_proxy_request = _proxy_auth.verify_proxy_request
 
-sel = _sel_module.sel
+#: The backend SDK's audit writer. Built per row: with no name it writes as the app the
+#: gateway named in ``KIROCREW_APP_NAME``, so a row reads ``app:md-notebook``.
+audit_log = sdk.audit_log
+scrub_outbound = sdk.scrub_outbound
+redact_local_paths = sdk.redact_local_paths
+
+#: What an error body says in place of a text the gateway could not scrub.
+WITHHELD_ERROR = "this error could not be shown: Kiro Crew could not scrub its text"
 
 
 class ApiError(Exception):
@@ -109,13 +115,12 @@ async def proxy_auth_middleware(request: web.Request, handler: Callable) -> web.
         # SEL writes are blocking file I/O, so emit off-loop; log only the
         # path (no query string), which can carry note names.
         def _audit_denied() -> None:
-            sel().log_api_access(
-                caller=APP_NAME,
-                operation="proxy_auth_failed",
-                outcome="denied",
-                source="app",
-                resources=request.path,
-            )
+            try:
+                writer = audit_log()
+            except Exception:  # noqa: BLE001 - the denial stands whether or not it is logged
+                logger.warning("md-notebook: could not audit a proxy-auth denial", exc_info=True)
+                return
+            writer.record("proxy_auth_failed", "denied", resources=request.path)
 
         await asyncio.to_thread(_audit_denied)
         return web.json_response(
@@ -169,9 +174,18 @@ def _safe_error(exc: BaseException) -> str:
     The path pass is the load-bearing one: the dominant shape here is an OS error
     like ``[Errno 2] No such file or directory: '/home/<user>/.kiro/crew/...'``,
     which the credential and URL passes do not match at all.
+
+    Both passes are the backend SDK's: ``scrub_outbound`` (credentials and
+    exfiltration URLs, through the gateway's active policy) and
+    ``redact_local_paths``. A text either pass could not finish is never sent:
+    :data:`WITHHELD_ERROR` goes in its place.
     """
-    text = security.redact(str(exc))
-    text, _ = security.redact_local_paths(text)
+    try:
+        text = scrub_outbound(str(exc)).text
+        text, _ = redact_local_paths(text)
+    except Exception:  # noqa: BLE001 - an unscrubbed text never reaches the browser
+        logger.warning("md-notebook: could not scrub an error body; withholding it", exc_info=True)
+        return WITHHELD_ERROR
     return text
 
 

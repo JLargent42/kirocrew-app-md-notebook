@@ -444,7 +444,8 @@ async def test_settings_writes_apply_in_arrival_order(fixtures) -> None:
 @pytest.mark.asyncio
 async def test_auto_sync_permission_flip_is_audited(fixtures) -> None:
     """Enabling autoSync authorizes unattended `git push`; the permission flip
-    MUST leave a SEL record. A no-op re-write (True->True) writes nothing."""
+    MUST leave a SEL record, written as the app through the backend SDK's audit
+    writer. A no-op re-write (True->True) writes nothing."""
     from kiro_crew.sel import sel
 
     server_mod, _remote, _seed = fixtures
@@ -454,7 +455,8 @@ async def test_auto_sync_permission_flip_is_audited(fixtures) -> None:
         return [
             e.get("outcome")
             for e in sel().recent(limit=1000)
-            if e.get("operation") == "md_notebook.settings.autoSync"
+            if e.get("operation") == "md-notebook.settings.autoSync"
+            and e.get("caller_identity") == "app:md-notebook"
             and fingerprint in (e.get("resources") or "")
         ]
 

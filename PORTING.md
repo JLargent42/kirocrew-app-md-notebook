@@ -6,7 +6,12 @@ the head of [kirodotdev/KiroCrew#36365](https://github.com/kirodotdev/KiroCrew/p
 with that pull request's later head `f38999c0e3` and with Kiro Crew main up to
 `f88806df43`, whose changes to the copied files are a test comment, the sort
 menu's `aria-expanded` (kirodotdev/KiroCrew#37851) and a note read that drops a
-UTF-8 BOM (kirodotdev/KiroCrew#37847), each carried here with its test: the
+UTF-8 BOM (kirodotdev/KiroCrew#37847), each carried here with its test. Every
+later change to the copied files is carried too: the Windows git lookup that
+skips the drive-less POSIX folders (kirodotdev/KiroCrew#40914), the reap of the
+`tmp_pack_*` files a killed sync fetch leaves (kirodotdev/KiroCrew#44275), and
+the busy controls that keep keyboard focus (kirodotdev/KiroCrew#44898). The
+copied files are the
 backend at
 `src/kiro_crew/apps/builtins/md_notebook/`, its dashboard page at
 `website/src/apps/md-notebook/`, its store art at
@@ -29,8 +34,9 @@ here.
 ## What carried over unchanged
 
 - `app.json` `name` (`md-notebook`), `version` (the built-in's `1.0.0`, raised
-  to `1.0.1` for the first release Kiro Crew pins and to `1.0.2` for the two
-  fixes above, and only ever raised), `permissions`
+  to `1.0.1` for the first release Kiro Crew pins, to `1.0.2` for the two
+  fixes above and to `1.0.3` for the backend's move onto the public backend
+  SDK, and only ever raised), `permissions`
   (`/apps/md-notebook/api`, `/api/knowledge`), `credentialMasks` (`state/`),
   `platform`, `defaultEnabled` (`false`), every display field, `useCases` and
   `configuration`. `tests/test_manifest_contract.py` compares them with the
@@ -60,9 +66,9 @@ here.
 | Built-in | Here | Why |
 |---|---|---|
 | `"backend": {"entryPoint": "kiro_crew.apps.builtins.md_notebook.server"}` | `"entryPoint": "backend/server.py"` | A module-style entry resolves only inside the Kiro Crew package. A file entry inside the app's own tree is the external form. `server.py` puts the app root on `sys.path` when run as a script, so its siblings import as `backend.*`. |
-| `from kiro_crew... import ...` in five modules | One host bridge (`backend/_host.py`) | See [Host bridge](#host-bridge-private-kiro-crew-imports). |
-| The state directory from `kiro_crew.md_notebook_state.default_app_state_dir()` | `server_store._app_state_dir()`: `<config_dir()>/apps/md-notebook/data/state` | The same path, computed here. `md_notebook_state` is core's own module (the moves of older layouts into that directory), not something a backend should import. |
-| `sel().log_api_access(..., source="builtin-app")` | `source="app"` | This copy is an installed app; it says so. |
+| `from kiro_crew... import ...` in five modules | One host bridge (`backend/_host.py`) over two PUBLIC host modules | See [Host bridge](#host-bridge-public-kiro-crew-modules). |
+| The state directory from `kiro_crew.md_notebook_state.default_app_state_dir()` | `server_store._app_state_dir()`: `<KIROCREW_HOME>/apps/md-notebook/data/state` | The same path, computed here from the `KIROCREW_HOME` the gateway sets on every backend. `md_notebook_state` is core's own module (the moves of older layouts into that directory), not something a backend should import. |
+| `sel().log_api_access(caller="md-notebook", operation="md_notebook.settings.autoSync", ...)` | The backend SDK's `audit_log()`: `record_or_raise("settings.autoSync", ...)` for an enable, `record(...)` for a disable and for a proxy-signature refusal | The row is written as the app the gateway named: caller `app:md-notebook`, operation `md-notebook.settings.autoSync`, source `app`. |
 | The facade module's canonical name `kiro_crew.apps.builtins.md_notebook.server`, its logger and `ApiError.__module__` | `backend.server` | The dotted name this tree imports under. |
 | `iconUrl` / `heroImage*` as absolute `/app-assets/...` SVGs | `iconPath` / `heroImage*` / `screenshots` as repo-relative PNGs under `assets/` | A registry app's art is repo-relative, and the catalog's publish step refuses SVG for a non-builtin source. The PNGs were rendered from the built-in SVGs (the icon at 512×512 on an opaque tile with its `--ico-a` / `--ico-b` tokens resolved to fixed green tones; heroes at 1200×675; detail banners at 1200×288). The SVGs are kept beside them. The store screenshot is the README's light hero. |
 | `ui.pages` `[{"route": "/md-notebook", "icon": "NotebookPen"}]`, page compiled into the dashboard | `ui.entry: "dist/index.mjs"` (a committed ESM bundle built from `ui/src/`), `ui.pages` `[{"route": "/apps/md-notebook", "label": "Notes"}]`, no `icon` | An installed app ships its page as a bundle AppHost loads. The legacy `/md-notebook` route and glyph of an ADOPTED record come from Kiro Crew's adoption pin, never from this manifest. |
@@ -70,32 +76,46 @@ here.
 | `features: []` | absent | Empty; the field means nothing for an installed app. |
 | No `minKiroCrewVersion` | `"minKiroCrewVersion": "0.13.0"` | The first Kiro Crew whose `credentialMasks` accepts a directory entry (`state/`, #36346). An older host would refuse the manifest. |
 
-## Host bridge: private Kiro Crew imports
+## Host bridge: public Kiro Crew modules
 
 The backend runs under the gateway's own interpreter (this app has no
-`requirements.txt`, so no app venv is made), so it can use the host's own
-security code instead of a copy that would drift from the policy every other
-Kiro Crew surface enforces. None of these is a published App Kit surface for a
-spawned backend yet. Every one is imported in `backend/_host.py` and nowhere
-else; a name the host lacks is recorded, and `server.py` refuses to start
-(naming them) rather than run with a weaker fence. `tests/test_host_bridge.py`
-pins that, and that the gateway's launch serves `/health`.
+`requirements.txt`, so no app venv is made), so it uses the host's own security
+controls instead of copies that would drift from the policy every other Kiro Crew
+surface enforces. It reaches two host modules, both public, and nothing else:
+the backend SDK (`kiro_crew.apps.backend_sdk`, App Kit `api-reference.md`,
+"Backend SDK"), at App Kit level 21, and the proxy signature check
+(`kiro_crew.apps.proxy_auth`, "Proxy Authentication"). Every name is imported in
+`backend/_host.py` and nowhere else; a name the host lacks, or a backend SDK below
+level 21, is recorded, and `server.py` refuses to start (naming them) rather than
+run with a weaker fence. `tests/test_host_bridge.py` pins that, and that the
+gateway's launch serves `/health`.
 
 | Host module | Names | Use |
 |---|---|---|
-| `kiro_crew.apps.proxy_auth` | `verify_proxy_request`, `raw_request_target` | The gateway's signature on every proxied request. (This one IS public: App Kit `api-reference.md`, "Proxy Authentication".) |
-| `kiro_crew.security` | `redact`, `redact_local_paths`, `path_contains_sensitive` | Error text redaction, and the credential fence on attach and clone paths |
-| `kiro_crew.hooks` | `is_sensitive_path`, `safe_read_file_bytes`, `FileTooLargeError` | The credential fence on every note path, and the link-safe read |
-| `kiro_crew.git_config_hooks` | `config_hook_disable_args`, `ConfigHookScanError` | Neutralizes repo-defined git hooks, filters and helpers on every git call |
-| `kiro_crew.git_tmp_packs` | `reap_stale_tmp_packs` | Removes the orphaned `tmp_pack_*` a timed-out vault fetch leaves behind |
-| `kiro_crew.git_worktree_scope` | `worktree_probe_failure_is_empty_scope` | Reads a failed worktree probe the way the host does |
-| `kiro_crew.atomic_write` | `replace_with_retry`, `rename_with_retry`, `refuse_linked_parent` | Note and state publishes, with the Windows sharing-violation retry and the planted-link refusal |
-| `kiro_crew.platform_compat` | `IS_POSIX`, `IS_WINDOWS`, `CREATE_NEW_PROCESS_GROUP`, `kill_and_reap`, `is_link_or_junction`, `restrict_to_owner`, `rmtree_force` | The host's cross-platform process, link and permission helpers |
-| `kiro_crew.config.paths` | `config_dir` | The active data home (`KIROCREW_HOME`) |
-| `kiro_crew.constants` | `WINDOWS_DEVICE_STEMS` | Reserved Windows names a new note may not take |
-| `kiro_crew.loop_lock` | `LoopBoundLock` | The per-loop locks the save path serializes on |
-| `kiro_crew.sel` | `sel` | The security event log (critical writes for the auto-sync switch) |
-| `kiro_crew._facade_mirror` | `install`, `MirroredModule` | The patch-reaching facade `server.py` is over its four owner modules |
+| `kiro_crew.apps.proxy_auth` | `verify_proxy_request`, `raw_request_target` | The gateway's signature on every proxied request |
+| `kiro_crew.apps.backend_sdk` | `scrub_outbound`, `redact_local_paths` | Error text redaction (credentials and exfiltration URLs, then host paths); a text either pass cannot finish is withheld |
+| | `is_sensitive_path`, `contains_sensitive_path` | The credential fence on attach and clone paths, both directions |
+| | `read_bytes_nofollow`, `FileTooLargeError` | Every note read: the sensitive-path gate, no link at the final name, the opened descriptor checked, and no hardlinked or non-regular file |
+| | `run_sandboxed_async`, `SandboxUnavailableError`, `git_hook_disable_args_async`, `GitHookScanError`, `trusted_git_bin` | Every git call: the vault's config-defined hooks turned off by name (listed by a sandboxed git), then git itself started through the gateway's sandbox chokepoint. `trusted_git_bin` is asked first for git's location, before this app's own fixed install roots |
+| | `worktree_probe_failure_is_empty_scope` | Reads a failed worktree probe the way the host does |
+| | `atomic_write`, `restrict_to_owner` | State publishes (owner-only, refused when that cannot be applied, and refused through a planted link); the token re-locked when it is read |
+| | `replace_with_retry`, `rename_with_retry` | Note saves and moves, with the Windows sharing-violation retry |
+| | `IS_WINDOWS`, `is_link_or_junction`, `rmtree_force` | The host's cross-platform link and delete helpers |
+| | `WINDOWS_DEVICE_STEMS` | Reserved Windows names a new note may not take |
+| | `audit_log` | The security event log, written as the app the gateway named (critical for the auto-sync switch) |
+
+Three helpers the built-in imported from the host are code structure with no
+policy, so this repository carries its own copy of each instead
+(`backend/_loop_lock.py`, `backend/_facade_mirror.py`, `backend/_tmp_packs.py`,
+each from the Kiro Crew commit its header names): the per-loop locks the save
+path serializes on, the patch-reaching facade `server.py` is over its four owner
+modules, and the reaper of the `tmp_pack_*` files a killed vault fetch leaves.
+The data home is the `KIROCREW_HOME` the gateway sets on every backend.
+
+Two behaviours are stricter than the built-in's. A note that is a hardlink, or
+not a regular file, reads as refused (access denied), where the built-in's read
+admitted a hardlink. A state file whose owner-only lockdown cannot be applied is
+not written, where the built-in warned and wrote it.
 
 ## Page: dashboard modules the bundle cannot import
 
@@ -139,12 +159,13 @@ is pinned by `tests/test_manifest_contract.py`.
    move at every boot; and the backend spawn waits for it for that record too.
    Nothing changes in this repository, but md-notebook must not be pinned on a
    core build without #37464.
-2. **Core still names Notes.** Besides `md_notebook_state`, the masks of the old
-   locations (`sandbox_leaves.py`, `sandbox_precreate.py`, `sandbox_staging.py`,
-   `security/paths_lists.py`), the shipped backend's `-I` launch in
-   `apps/backend.py`, `components/appstore/appManifest.ts`'s catalog keys and a
-   handful of comments name it. Those are the "move out" step in Kiro Crew,
-   not this repository's.
+2. **Core still names Notes, by design.** `md_notebook_state` and the masks of
+   the old locations (`sandbox_leaves.py`, `sandbox_precreate.py`,
+   `sandbox_staging.py`, `security/paths_lists.py`) stay in Kiro Crew: they
+   move and fence state that core itself once owned. Everything else that names
+   the app there (its wheel copy, the shipped backend's `-I` launch in
+   `apps/backend.py`, `components/appstore/appManifest.ts`'s catalog keys) goes
+   with the wheel copy, in Kiro Crew, not here.
 3. **U1. Images in notes still use the dashboard's `/api/file-raw`.** It is not
    in `permissions.api` and not an App Kit surface; the built-in relied on it
    too. A renamed route breaks note images (the alt text shows).
@@ -161,11 +182,15 @@ is pinned by `tests/test_manifest_contract.py`.
 
 ## Tests
 
-- `tests/`: the eight backend suites and the app's two own suites, unchanged
-  apart from the import path, run against the pinned Kiro Crew
-  (`tests/requirements.txt`). `tests/conftest.py` is the subset of Kiro Crew's
-  test floor they need (data home and security log pinned per run, the floor's
-  own `MonkeyPatch`, `requires_symlinks`). Not ported:
+- `tests/`: the eight backend suites and the app's two own suites, run against
+  the pinned Kiro Crew (`tests/requirements.txt`). Apart from the import path,
+  they patch the bridge's names where the built-in's patched a private module
+  (the note read, the sensitive-path checks, the audit writer, the platform
+  flag through `md_notebook_helpers.set_windows`), and the git boundary tests
+  drive the backend SDK's sandboxed spawn. `tests/conftest.py` is the subset of
+  Kiro Crew's test floor they need (data home, app name and security log pinned
+  per run, the floor's own `MonkeyPatch`, `requires_symlinks`, and the
+  unconfined-spawn permission on a host with no sandbox backend). Not ported:
   `test/test_server_md_notebook_facade.py`, which holds the facade to Kiro
   Crew's repository-wide facade-mirror scan; `test_md_notebook_state.py`,
   `test_md_notebook_real_sandbox.py` and `test_sandbox_md_notebook_carveout.py`,
