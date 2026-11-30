@@ -189,8 +189,10 @@ is pinned by `tests/test_manifest_contract.py`.
   flag through `md_notebook_helpers.set_windows`), and the git boundary tests
   drive the backend SDK's sandboxed spawn. `tests/conftest.py` is the subset of
   Kiro Crew's test floor they need (data home, app name and security log pinned
-  per run, the floor's own `MonkeyPatch`, `requires_symlinks`, and the
-  unconfined-spawn permission on a host with no sandbox backend). Not ported:
+  per run, the floor's own `MonkeyPatch`, `requires_symlinks`, and every
+  sandboxed spawn on the gateway's permitted no-backend path, since a real host
+  runs the backend inside the gateway's sandbox instead of building one per git
+  call). Not ported:
   `test/test_server_md_notebook_facade.py`, which holds the facade to Kiro
   Crew's repository-wide facade-mirror scan; `test_md_notebook_state.py`,
   `test_md_notebook_real_sandbox.py` and `test_sandbox_md_notebook_carveout.py`,
@@ -205,3 +207,10 @@ is pinned by `tests/test_manifest_contract.py`.
 - `tests/test_manifest_contract.py`, `tests/test_host_bridge.py` and
   `ui/tests/catalogs.test.ts` are new: what adoption needs from this tree, the
   bridge, and the bundled catalogs.
+- Ported with the built-in copy's deletion from Kiro Crew's own suite, where they
+  exercised the copy: `tests/test_server_host.py` (the file manager, reveal and
+  folder chooser), `tests/test_md_notebook_git_hooks.py` (config-defined git
+  hooks never run), `tests/test_md_notebook_held_files.py` (Windows delete and
+  move over a held file), `tests/test_md_notebook_git_tree_removal.py` (a refused
+  clone leaves no read-only checkout) and `tests/test_md_notebook_state_writers.py`
+  (the state writers stage inside the masked directory).

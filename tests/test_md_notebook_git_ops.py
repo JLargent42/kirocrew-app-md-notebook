@@ -81,7 +81,7 @@ async def test_run_git_refuses_when_the_host_cannot_sandbox_git(monkeypatch) -> 
     """No sandbox, no git: the refusal surfaces as a GitError, never an unsandboxed run."""
 
     async def refused(argv, **kwargs):
-        raise git_ops.SandboxUnavailableError("no sandbox backend")
+        raise git_ops.SandboxUnavailableError("no sandbox backend", "no_backend", "")
 
     _sandboxed_git(monkeypatch, refused)
 

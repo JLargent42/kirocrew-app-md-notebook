@@ -14,10 +14,13 @@
   back for the rest of the test.
 * Every test runs as the backend the gateway spawns: ``KIROCREW_APP_NAME`` is
   ``md-notebook``, the name the backend SDK's audit writer attributes rows to.
-* On a host with no sandbox backend (the Linux CI runners), the gateway's
-  chokepoint is told the operator permits an unconfined spawn, so git runs
-  there as it does on Windows: unconfined, scrubbed and audited. Where a
-  backend exists (macOS) the setting is inert and git runs sandboxed.
+* Every spawn through the gateway's sandbox chokepoint (each git call) takes its
+  no-backend path with the operator's permission: unconfined, env-scrubbed and
+  audited, as on Windows. On a real host the backend itself runs inside the
+  gateway's sandbox, where the chokepoint passes each git through within that
+  boundary instead of building a fresh sandbox per call; the sandbox is Kiro
+  Crew's own and tested there. Building one per git call, as an unsandboxed test
+  process otherwise would, costs minutes on a macOS runner.
 """
 
 from __future__ import annotations
@@ -117,14 +120,15 @@ def _isolated_home(tmp_path: Path, _floor_monkeypatch: pytest.MonkeyPatch) -> Pa
 
 
 @pytest.fixture(autouse=True)
-def _unconfined_spawn_without_a_backend(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
-    """Permit the sandbox chokepoint's unconfined spawn where the host has no backend.
+def _spawns_run_unconfined(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every spawn through the sandbox chokepoint takes its permitted no-backend path.
 
-    ``agent.sandbox_allow_unsandboxed_exec``, read through the seam Kiro Crew's own
-    suite pins it with. It only decides what happens when no sandbox backend exists,
-    which is the Linux CI runners' case; Windows permits it by default, and on a host
-    with a backend the wrap applies whatever it says.
+    Pinned through the seams Kiro Crew's own suite pins them with: no backend
+    (``detect_backend``), and ``agent.sandbox_allow_unsandboxed_exec`` granted
+    (``_allow_unsandboxed_exec``), which only decides what happens without one. See the
+    module docstring for why the suite does not build a sandbox per git call.
     """
     from kiro_crew import sandbox
 
+    _floor_monkeypatch.setattr(sandbox, "detect_backend", lambda *_a, **_k: "none")
     _floor_monkeypatch.setattr(sandbox, "_allow_unsandboxed_exec", lambda: True)

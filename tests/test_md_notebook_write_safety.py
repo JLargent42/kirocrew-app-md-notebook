@@ -721,7 +721,9 @@ async def _parked_behind(lock: LoopBoundLock, contender: asyncio.Task, what: str
     contender that finishes instead of parking fails here by name; one that never
     parks fails at ``until_parked``'s deadline, quoting how many waiters it saw.
     """
-    parked = asyncio.ensure_future(until_parked(lock, describe=lambda: what))
+    # ``until_parked`` reads Kiro Crew's own LoopBoundLock, not this repository's copy, so it
+    # gets the running loop's ``asyncio.Lock`` the copy holds: what a contender parks on.
+    parked = asyncio.ensure_future(until_parked(lock._bound(), describe=lambda: what))
     try:
         # flake-ok: pre-existing asyncio.wait with no timeout; until_parked's own deadline bounds it, moved verbatim; tracked for a de-flake pass
         await asyncio.wait({parked, contender}, return_when=asyncio.FIRST_COMPLETED)
