@@ -690,7 +690,7 @@ def _windows_child_git() -> Optional[str]:
         program = _windows_folders(("GetModuleFileNameW",))
         system = _windows_folders(("GetSystemDirectoryW",))
         windows = _windows_folders(("GetWindowsDirectoryW",))
-    except (OSError, AttributeError):
+    except (ImportError, OSError, AttributeError):
         return None
     if not (program and system and windows):
         return None

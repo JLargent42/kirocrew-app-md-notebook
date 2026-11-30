@@ -124,10 +124,12 @@ ssh-agent socket no longer syncs there; a key file still works. An
 `MD_NOTEBOOK_GIT_BIN` override must be an absolute path to a file called `git`
 (`git.exe`), because the hook check runs git by name from that folder. On Windows
 the trusted git's folder is put at the front of the backend's own PATH, since
-Windows looks a child up on the parent's PATH, and git no longer gets a console
-process group of its own (`CREATE_NEW_PROCESS_GROUP`), which the backend SDK's
-spawn does not set; the backend runs without a console, so no console signal
-reaches either.
+Windows looks a child up on the parent's PATH, and git now runs in the backend's
+console process group instead of one of its own (`CREATE_NEW_PROCESS_GROUP`), which
+the backend SDK's spawn does not set. The gateway starts the backend in a group of
+its own, which turns Ctrl+C off for the backend and everything it starts, git
+included, so a Ctrl+C in a console the gateway shares still does not reach git;
+Ctrl+Break reaches every process on that console, as it did before.
 
 ## Page: dashboard modules the bundle cannot import
 
